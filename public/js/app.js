@@ -7,10 +7,10 @@ import { viewAdmin, viewAccount } from './views-admin.js';
 const root = document.getElementById('app');
 const NAV = [
   ['#/', '🏠', 'Accueil', () => true],
-  ['#/staff', '🛡️', 'Suivi staff', () => true],
+  ['#/staff', '🛡️', 'Staff', () => true],
   ['#/controles', '📋', 'Contrôles', () => true],
   ['#/admin', '⚙️', 'Réglages', isAdmin],
-  ['#/compte', '👤', 'Mon compte', () => true],
+  ['#/compte', '👤', 'Compte', () => true],
 ];
 
 function loginView(err = '') {
@@ -77,4 +77,7 @@ async function boot() {
 }
 on('auth', () => { if (!document.querySelector('.login')) root.replaceChildren(loginView('Session expirée, reconnecte-toi.')); });
 window.addEventListener('hashchange', route);
+// changement de format (rotation iPad / iPhone) : on redessine si on passe le seuil téléphone
+let phone = window.matchMedia('(max-width:760px)').matches;
+window.matchMedia('(max-width:760px)').addEventListener('change', (e) => { if (e.matches !== phone) { phone = e.matches; if (!document.querySelector('.modal-bg')) route(); } });
 boot();

@@ -1,4 +1,4 @@
-import { h, api, state, toast, modal, field, isAdmin, download, fmtDate, fmtDateTime, emit, sigPad, askSignature } from './core.js';
+import { h, api, state, toast, modal, field, isAdmin, download, fmtDate, fmtDateTime, emit, sigPad, askSignature, isPhone } from './core.js';
 import { ctlStatus } from './views-home.js';
 
 const PER = () => state.info.periodicities;
@@ -157,7 +157,10 @@ export async function viewControl(id) {
             } }, 'Générer et envoyer'))) : null)),
     isAdmin() && c.has_template ? upcomingCard(c) : null,
     h('div', { class: 'section' }, 'Archive'),
-    c.runs.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Période', 'Document généré', 'Signature', 'E-mail', 'Réalisation', 'Commentaire', ''].map((x) => h('th', {}, x)))), h('tbody', {}, c.runs.map(runRow))))
+    c.runs.length && isPhone() ? h('div', { class: 'rcards' }, c.runs.map((r) => { const tr = runRow(r), td = [...tr.children];
+      return h('div', { class: 'rcard' }, h('div', { class: 'row' }, td[0].firstChild, h('span', { class: 'spacer' }), ...td[4].childNodes), h('div', { class: 'muted small' }, td[0].lastChild.textContent),
+        h('div', { class: 'row' }, ...td[2].childNodes, ...td[3].childNodes, ...td[1].childNodes), td[5].textContent ? h('div', { class: 'small' }, td[5].textContent) : null, h('div', { class: 'row' }, ...td[6].childNodes)); }))
+    : c.runs.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Période', 'Document généré', 'Signature', 'E-mail', 'Réalisation', 'Commentaire', ''].map((x) => h('th', {}, x)))), h('tbody', {}, c.runs.map(runRow))))
       : h('p', { class: 'empty' }, 'Aucun document généré pour l\'instant.'),
     h('div', { style: { marginTop: '18px' } }, placeholdersHelp()));
 }

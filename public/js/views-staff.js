@@ -1,4 +1,4 @@
-import { h, api, state, toast, modal, field, isAdmin, download, fmtDate, fmtDateTime, relDays, emit } from './core.js';
+import { h, api, state, toast, modal, field, isAdmin, download, fmtDate, fmtDateTime, relDays, emit, isPhone } from './core.js';
 import { evalCell, globalStatus, nextDeadline, STATUS_OPTIONS, QUARTER_OPTIONS, DATE_OVERRIDES, parseDate, isoDay, normQuarter } from './eval.js';
 
 const GL = { green: '✅ Conforme', amber: '⚠ À surveiller', red: '🚨 À corriger', gray: '—' };
@@ -165,17 +165,51 @@ export async function viewTeam(id, params) {
     return tr;
   });
   tbody.append(...rows);
-  q.addEventListener('input', () => { const s = q.value.toLowerCase(); rows.forEach((r) => { r.style.display = r.dataset.n.includes(s) ? '' : 'none'; }); });
+  // vue cartes (téléphone) : nom + statut, on déplie pour voir les documents
+  const cards = t.employees.map((e) => {
+    const g = globalStatus(t.fields, e.cells), nd = nextDeadline(t.fields, e.cells);
+    const bad = t.fields.filter((f) => f.type !== 'text' && ['red', 'amber'].includes(evalCell(f.type, e.cells[f.id]?.value).color)).length;
+    const card = h('div', { class: `ecard ${e.id === focus ? 'focus open' : ''}`, 'data-n': e.name.toLowerCase(), 'data-g': g },
+      h('div', { class: 'ecard-h', onclick: () => card.classList.toggle('open') }, h('span', { class: `dot ${g}` }),
+        h('div', { class: 'grow' }, h('b', {}, e.name), h('small', {}, nd ? `${nd.label} : ${fmtDate(isoDay(nd.date))}${bad ? ` · ${bad} point(s)` : ''}` : bad ? `${bad} point(s) à voir` : 'Tout est à jour')),
+        h('span', { class: `pill ${g}` }, { green: '✓', amber: '⚠', red: '✕', gray: '—' }[g])),
+      h('div', { class: 'ecard-b' }, t.fields.map((f) => {
+        const c = e.cells[f.id], r = evalCell(f.type, c?.value);
+        return h('div', { class: 'frow' }, h('span', { class: 'l' }, f.label),
+          c?.link ? h('a', { class: 'lnk', href: c.link, target: '_blank', rel: 'noopener' }, '🔗') : null,
+          fiches[`${e.id}|${f.id}`] ? h('a', { class: 'lnk', href: '#', onclick: (ev) => { ev.preventDefault(); download(`/api/verifications/${fiches[`${e.id}|${f.id}`]}/file`); } }, '📄') : null,
+          h('span', { class: `chip ${r.color} ${isAdmin() ? 'click' : ''}`, onclick: isAdmin() ? () => editCell(t, e, f) : null }, r.text));
+      }),
+      h('div', { class: 'row', style: { marginTop: '8px' } },
+        isAdmin() ? h('button', { class: 'btn small', onclick: () => editEmployee(teams, t, e) }, '✎ Modifier') : null,
+        nd || g !== 'green' ? h('a', { class: 'btn small', target: '_blank', rel: 'noopener', href: outlook(t.lead_email, e.name, nd ? nd.label : 'documents H&S', nd ? `échéance ${fmtDate(isoDay(nd.date))}` : '', t.label) }, '✉ Relancer') : null)));
+    return card;
+  });
+  let filt = 'all';
+  const apply = () => {
+    const s = q.value.toLowerCase();
+    for (const el of [...rows, ...cards]) {
+      const g = el.dataset.g ?? globalStatus(t.fields, t.employees.find((x) => x.name.toLowerCase() === el.dataset.n)?.cells || {});
+      el.style.display = el.dataset.n.includes(s) && (filt === 'all' || g === filt) ? '' : 'none';
+    }
+  };
+  rows.forEach((r, i) => { r.dataset.g = globalStatus(t.fields, t.employees[i].cells); });
+  const cnt = (k) => t.employees.filter((e) => globalStatus(t.fields, e.cells) === k).length;
+  const filters = h('div', { class: 'filters' }, [['all', `Tous (${t.employees.length})`], ['red', `À corriger (${cnt('red')})`], ['amber', `À surveiller (${cnt('amber')})`], ['green', `Conformes (${cnt('green')})`]].map(([k, l]) =>
+    h('button', { class: k === 'all' ? 'on' : '', onclick: (ev) => { filt = k; filters.querySelectorAll('button').forEach((b) => b.classList.remove('on')); ev.currentTarget.classList.add('on'); apply(); } }, l)));
+  q.addEventListener('input', apply);
   const table = h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { class: 'name' }, 'Nom'), t.fields.map((f) => h('th', {}, f.label)), h('th', {}, 'Prochaine échéance'), h('th', {}, 'Statut'), h('th', {}, ''))),
     t.employees.length ? tbody : h('tbody', {}, h('tr', {}, h('td', { colspan: t.fields.length + 4, class: 'empty' }, 'Aucun salarié dans cette équipe.')))));
-  setTimeout(() => { if (focus) document.querySelector('tr[style*="outline"]')?.scrollIntoView({ block: 'center' }); }, 50);
+  setTimeout(() => { if (focus) document.querySelector('tr[style*="outline"], .ecard.focus')?.scrollIntoView({ block: 'center' }); }, 50);
+  const phone = isPhone();
   return h('div', {},
     h('div', { class: 'topline' }, h('h1', {}, t.label), h('span', { class: 'spacer' }),
-      t.lead_email ? h('span', { class: 'muted small' }, `Chef d'équipe : ${t.lead_name || ''} ${t.lead_email}`) : h('span', { class: 'chip amber' }, "Pas d'adresse chef d'équipe")),
+      t.lead_email ? h('span', { class: 'muted small hide-m' }, `Chef d'équipe : ${t.lead_name || ''} ${t.lead_email}`) : h('span', { class: 'chip amber' }, "Pas d'adresse chef d'équipe")),
     teamTabs(teams, t.id),
-    h('div', { class: 'row', style: { marginBottom: '10px' } }, q, h('span', { class: 'spacer' }),
-      isAdmin() ? h('button', { class: 'btn', onclick: () => recapPreview(t) }, '📧 Récap de l\'équipe') : null,
+    h('div', { class: 'row', style: { marginBottom: '8px' } }, q, h('span', { class: 'spacer' }),
+      isAdmin() ? h('button', { class: 'btn', onclick: () => recapPreview(t) }, phone ? '📧 Récap' : '📧 Récap de l\'équipe') : null,
       isAdmin() ? h('button', { class: 'btn primary', onclick: () => editEmployee(teams, t, null) }, '+ Ajouter') : null),
-    table,
-    isAdmin() ? h('p', { class: 'muted small' }, 'Clique sur une case pour la modifier et y coller le lien SharePoint du document. Clique sur un nom pour le modifier ou le retirer du suivi.') : null);
+    h('div', { style: { marginBottom: '10px' } }, filters),
+    phone ? h('div', { class: 'ecards' }, cards.length ? cards : h('p', { class: 'empty' }, 'Aucun salarié dans cette équipe.')) : table,
+    isAdmin() ? h('p', { class: 'muted small' }, phone ? 'Touche un salarié pour voir ses documents, puis une case pour la modifier.' : 'Clique sur une case pour la modifier et y coller le lien SharePoint du document. Clique sur un nom pour le modifier ou le retirer du suivi.') : null);
 }

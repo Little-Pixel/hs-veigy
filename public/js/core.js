@@ -91,3 +91,5 @@ export async function askSignature(title, intro) {
   return modal(title, h('div', {}, intro ? h('p', { class: 'muted', style: { marginTop: 0 } }, intro) : null, pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`)),
     [{ label: 'Annuler' }, { label: '✍ Signer', class: 'primary', onclick: () => { if (pad.isEmpty()) { toast('Signe dans le cadre', 'bad'); return false; } return pad.toDataURL(); } }]);
 }
+
+export const isPhone = () => window.matchMedia('(max-width:760px)').matches;
