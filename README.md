@@ -5,6 +5,7 @@ Application web (Node.js + SQLite) pour piloter le H&S du club :
 - **Suivi staff** : documents et habilitations par équipe (statuts, dates d'expiration, trimestre HS02), code couleur, lien vers le scan stocké sur le SharePoint DL, export Excel.
 - **Relances automatiques** : récap hebdomadaire par chef d'équipe (+ récap global) et alertes par échéance (J-30, J-7, J0 par défaut), par e-mail (SMTP, ex. Brevo).
 - **Contrôles du bâtiment** : modèles Word / Excel / PDF datés automatiquement à chaque période (balises `{{PERIODE}}`, `{{LUNDI}}`, `{{JOUR1}}`…), envoyés prêts à imprimer, archivés avec la version complétée.
+- **Fiches de vérification** : on dépose une attestation (PDF ou photo), l'appli lit le nom et la date de validité (texte du PDF ou OCR), génère une fiche PDF (salarié, document, validité, assureur, vérifié par, empreinte SHA-256) et efface l'original. Pas de fiche pour le DBS.
 - Comptes : administrateur (modification) et lecture seule (GM, direction).
 
 > Ce dépôt ne contient que le code. Les données (base, modèles, archives) restent sur le serveur, dans `/var/lib/hs`. Les scans des documents des salariés restent sur le SharePoint DL : l'appli ne stocke que les dates, statuts et liens.

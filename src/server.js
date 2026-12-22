@@ -14,6 +14,7 @@ import * as CT from './controls.js';
 import { exportStaff } from './export.js';
 import { mailSettings, saveMailSettings, sendMail, wrapHtml, adminRecipients } from './mail.js';
 import { startJobs } from './jobs.js';
+import * as VF from './verify.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 8091);
@@ -126,7 +127,31 @@ app.get('/api/home', { preHandler: viewer }, async () => {
 });
 
 // ------------------------------------------------------------------ suivi staff
-app.get('/api/staff', { preHandler: viewer }, async () => ({ teams: ST.teamsFull(), overview: ST.overview() }));
+app.get('/api/staff', { preHandler: viewer }, async () => ({ teams: ST.teamsFull(), overview: ST.overview(), fiches: Object.fromEntries(VF.latestMap().map((v) => [`${v.employee_id}|${v.field_id}`, v.id])) }));
+// Fiches de vérification (l'original est lu puis effacé, jamais conservé)
+app.post('/api/staff/verify/analyze', { preHandler: admin }, async (req) => {
+  const b = {}; let file = null;
+  for await (const part of req.parts()) {
+    if (part.type === 'file') file = { buf: await part.toBuffer(), name: part.filename || 'document' };
+    else b[part.fieldname] = part.value;
+  }
+  const e = db.prepare('SELECT * FROM employees WHERE id = ?').get(b.employee_id), f = db.prepare('SELECT * FROM fields WHERE id = ?').get(b.field_id);
+  if (!e || !f || e.team_id !== f.team_id) fail(404, 'Introuvable');
+  if (VF.noFiche(f)) fail(400, 'Pas de fiche pour ce document : seul le statut est suivi.');
+  if (!file?.buf.length) fail(400, 'Fichier manquant');
+  if (!/\.(pdf|jpe?g|png|webp|heic|tiff?)$/i.test(file.name)) fail(400, 'Formats acceptés : PDF, JPG, PNG.');
+  return VF.analyze(file.buf, file.name, e, f);
+});
+app.post('/api/staff/verify/confirm', { preHandler: admin }, async (req) => {
+  const b = req.body || {};
+  return { ok: true, ...(await VF.confirm(String(b.token || ''), { valid_until: str(b.valid_until, 10), issuer: str(b.issuer, 80), note: str(b.note, 300) }, req.user)) };
+});
+app.get('/api/staff/verify', { preHandler: viewer }, async (req) => VF.listFor(Number(req.query.employee_id), Number(req.query.field_id)));
+app.get('/api/verifications/:id/file', { preHandler: viewer }, async (req, reply) => {
+  const v = db.prepare('SELECT * FROM verifications WHERE id = ?').get(req.params.id); if (!v) fail(404, 'Introuvable');
+  const p = path.join(VF.FICHE_DIR, path.basename(v.file)); if (!fs.existsSync(p)) fail(404, 'Fichier introuvable');
+  return sendFile(reply, p, v.file);
+});
 app.get('/api/staff/export.xlsx', { preHandler: viewer }, async (req, reply) => sendFile(reply, Buffer.from(await exportStaff()), `suivi-staff-HS_${new Date().toISOString().slice(0, 10)}.xlsx`));
 app.put('/api/staff/cell', { preHandler: admin }, async (req) => {
   const b = req.body || {};

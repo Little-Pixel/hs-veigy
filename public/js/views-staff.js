@@ -68,13 +68,47 @@ async function editCell(t, e, f) {
     body.append(field('Type de valeur', mode), wD, wO);
     if (mode.value === 'date') wO.style.display = 'none'; else wD.style.display = 'none';
   } else { input = h('input', { value: cur }); body.append(field('Valeur', input)); }
-  body.append(field('Lien vers le document (SharePoint)', link, 'Le scan reste sur le SharePoint DL : colle ici le lien de partage.'));
+  body.append(field('Lien vers le document (registre SharePoint)', link, 'L\'original reste sur le SharePoint DL : colle ici le lien de partage.'));
+  body.append(await ficheSection(t, e, f, () => (f.type === 'date' ? dateIn : input)));
   if (c.updated_at) body.append(h('p', { class: 'muted small' }, `Modifié le ${fmtDateTime(c.updated_at)}${c.upd_initials ? ` par ${c.upd_initials}` : ''}`));
   await modal(f.label, body, [{ label: 'Annuler' }, { label: 'Enregistrer', class: 'primary', onclick: async () => {
     const value = f.type === 'date' ? (mode.value === 'date' ? dateIn.value : ovIn.value) : input.value;
     await api('/api/staff/cell', { method: 'PUT', body: { employee_id: e.id, field_id: f.id, value, link: link.value.trim() } });
     toast('Enregistré', 'good'); emit('refresh');
   } }]);
+}
+
+const noFiche = (f) => /dbs|casier|honorabilit/i.test(`${f.key} ${f.label}`);
+async function ficheSection(t, e, f) {
+  const box = h('div', { class: 'help', style: { margin: '6px 0 12px' } });
+  if (noFiche(f)) { box.append(h('b', {}, '🔒 Document sensible'), h('div', { class: 'muted' }, 'Pas de fiche pour ce document : seul le statut est suivi.')); return box; }
+  const hist = await api(`/api/staff/verify?employee_id=${e.id}&field_id=${f.id}`);
+  const file = h('input', { type: 'file', accept: '.pdf,.jpg,.jpeg,.png,.webp,.heic', style: { display: 'none' } });
+  const zone = h('div');
+  file.addEventListener('change', async () => {
+    const fl = file.files[0]; if (!fl) return;
+    zone.replaceChildren(h('p', { class: 'muted' }, 'Lecture du document…'));
+    const fd = new FormData(); fd.append('employee_id', e.id); fd.append('field_id', f.id); fd.append('file', fl);
+    let r; try { r = await api('/api/staff/verify/analyze', { method: 'POST', form: fd }); } catch (x) { zone.replaceChildren(h('p', { class: 'err' }, x.message)); return; }
+    const d = h('input', { type: 'date', value: r.valid_until || '' }), iss = h('input', { value: r.issuer || '', placeholder: 'ex. AXA, Hiscox… (facultatif)' }), note = h('input', { placeholder: 'facultatif' });
+    zone.replaceChildren(
+      h('p', { class: 'small', style: { margin: '6px 0' } }, `Lecture : ${r.method} · nom du salarié trouvé : ${r.name_found}`),
+      r.dates.length ? h('div', { class: 'row small', style: { marginBottom: '8px' } }, 'Dates lues :', r.dates.map((x) => h('button', { class: 'run', onclick: () => { d.value = x; } }, x.split('-').reverse().join('/')))) : h('p', { class: 'small', style: { color: 'var(--amber-fg)' } }, 'Aucune date lue : saisis-la toi-même.'),
+      f.type === 'date' ? field("Valide jusqu'au", d) : null, field('Assureur / organisme', iss), field('Remarque', note),
+      h('button', { class: 'btn primary', onclick: async (ev) => {
+        ev.currentTarget.disabled = true;
+        try {
+          await api('/api/staff/verify/confirm', { method: 'POST', body: { token: r.token, valid_until: d.value, issuer: iss.value, note: note.value } });
+          toast('Fiche créée, suivi mis à jour. Range l\'original sur le SharePoint.', 'good'); document.querySelector('.modal-bg')?.remove(); emit('refresh');
+        } catch (x) { toast(x.message, 'bad'); ev.currentTarget.disabled = false; }
+      } }, '✓ Créer la fiche et mettre à jour'));
+  });
+  box.append(h('b', {}, '📄 Fiche de vérification'),
+    h('div', { class: 'muted', style: { margin: '2px 0 8px' } }, 'Dépose l\'attestation : l\'appli lit le nom et la date, crée une fiche (nom, document, validité, vérifié par) et efface l\'original.'),
+    isAdmin() ? h('div', {}, file, h('button', { class: 'btn small', onclick: () => file.click() }, '⇪ Déposer le document')) : '', zone,
+    hist.length ? h('div', { style: { marginTop: '8px' } }, hist.map((v) => h('div', { class: 'small' }, h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); download(`/api/verifications/${v.id}/file`); } }, `📄 Fiche du ${fmtDate(v.verified_at)}`),
+      ` · ${v.valid_until ? `valide jusqu'au ${fmtDate(v.valid_until)}` : 'statut'}${v.issuer ? ` · ${v.issuer}` : ''} · ${v.initials}`))) : '');
+  return box;
 }
 
 async function editEmployee(teams, t, e) {
@@ -108,7 +142,7 @@ async function recapPreview(t) {
 }
 
 export async function viewTeam(id, params) {
-  const { teams } = await load();
+  const { teams, fiches = {} } = await load();
   const t = teams.find((x) => x.id === id);
   if (!t) return h('p', { class: 'empty' }, 'Équipe introuvable.');
   const focus = Number(params.get('e')) || null;
@@ -121,7 +155,8 @@ export async function viewTeam(id, params) {
       t.fields.map((f) => {
         const c = e.cells[f.id], r = evalCell(f.type, c?.value);
         return h('td', {}, h('span', { class: `chip ${r.color} ${isAdmin() ? 'click' : ''}`, title: c?.updated_at ? `Modifié le ${fmtDateTime(c.updated_at)}` : '', onclick: isAdmin() ? () => editCell(t, e, f) : null }, r.text),
-          c?.link ? h('a', { class: 'lnk', href: c.link, target: '_blank', rel: 'noopener', title: 'Ouvrir le document' }, '🔗') : null);
+          c?.link ? h('a', { class: 'lnk', href: c.link, target: '_blank', rel: 'noopener', title: 'Ouvrir le document (SharePoint)' }, '🔗') : null,
+          fiches[`${e.id}|${f.id}`] ? h('a', { class: 'lnk', href: '#', title: 'Fiche de vérification', onclick: (ev) => { ev.preventDefault(); download(`/api/verifications/${fiches[`${e.id}|${f.id}`]}/file`); } }, '📄') : null);
       }),
       h('td', {}, nd ? [h('span', { class: `chip ${nd.color}` }, fmtDate(isoDay(nd.date))), h('span', { class: 'muted small' }, ` ${nd.label}`)] : h('span', { class: 'chip gray' }, '—')),
       h('td', {}, h('span', { class: `pill ${g}` }, GL[g])),

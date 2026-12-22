@@ -13,7 +13,7 @@ say() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 
 say "Paquets"
 apt-get update -q
-apt-get install -y -q git curl ca-certificates build-essential python3 caddy ufw >/dev/null
+apt-get install -y -q git curl ca-certificates build-essential python3 caddy ufw poppler-utils tesseract-ocr tesseract-ocr-fra tesseract-ocr-eng >/dev/null
 if [ "${INSTALL_PDF:-0}" = 1 ]; then
   say "LibreOffice (conversion PDF, ~400 Mo)"
   apt-get install -y -q --no-install-recommends libreoffice-writer-nogui libreoffice-calc-nogui >/dev/null || apt-get install -y -q --no-install-recommends libreoffice-writer libreoffice-calc >/dev/null
