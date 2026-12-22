@@ -1,0 +1,146 @@
+import { h, api, state, toast, modal, field, isAdmin, download, fmtDate, fmtDateTime, relDays, emit } from './core.js';
+import { evalCell, globalStatus, nextDeadline, STATUS_OPTIONS, QUARTER_OPTIONS, DATE_OVERRIDES, parseDate, isoDay, normQuarter } from './eval.js';
+
+const GL = { green: '✅ Conforme', amber: '⚠ À surveiller', red: '🚨 À corriger', gray: '—' };
+let cache = null;
+async function load() { cache = await api('/api/staff'); return cache; }
+
+function teamTabs(teams, cur) {
+  return h('div', { class: 'tabs' }, h('a', { class: `tab ${cur ? '' : 'on'}`, href: '#/staff' }, "Vue d'ensemble"),
+    teams.map((t) => h('a', { class: `tab ${cur === t.id ? 'on' : ''}`, href: `#/staff/${t.id}` }, t.label, ` (${t.employees.length})`)));
+}
+
+export async function viewStaff() {
+  const { teams, overview: o } = await load();
+  const q = h('input', { type: 'search', placeholder: 'Rechercher un salarié dans toutes les équipes…', style: { maxWidth: '380px' } });
+  const results = h('div', { class: 'list' });
+  q.addEventListener('input', () => {
+    const s = q.value.trim().toLowerCase(); results.replaceChildren();
+    if (s.length < 2) return;
+    for (const t of teams) for (const e of t.employees) if (e.name.toLowerCase().includes(s)) {
+      const g = globalStatus(t.fields, e.cells);
+      results.append(h('a', { class: 'li', href: `#/staff/${t.id}?e=${e.id}` }, h('span', { class: `dot ${g}` }), h('div', { class: 'grow' }, h('b', {}, e.name), h('small', {}, t.label)), h('span', { class: `pill ${g}` }, GL[g])));
+    }
+    if (!results.children.length) results.append(h('p', { class: 'muted' }, 'Aucun résultat.'));
+  });
+  const bar = (t) => h('div', { class: 'bar' }, ['green', 'amber', 'red'].map((k) => h('i', { style: { width: `${t.total ? (t[k] / t.total) * 100 : 0}%`, background: `var(--${k}-dot)` } })));
+  return h('div', {},
+    h('div', { class: 'topline' }, h('h1', {}, 'Suivi staff'), h('span', { class: 'spacer' }),
+      h('button', { class: 'btn', onclick: () => download('/api/staff/export.xlsx') }, '⬇ Export Excel'),
+      isAdmin() ? h('a', { class: 'btn', href: '#/admin/import' }, '⇪ Importer') : null),
+    teamTabs(teams, null),
+    h('div', { class: 'kpis' },
+      h('div', { class: 'kpi' }, h('b', {}, o.total), h('span', {}, 'salariés suivis')),
+      h('div', { class: 'kpi green' }, h('b', {}, `${o.rate} %`), h('span', {}, 'conformes')),
+      h('div', { class: 'kpi amber' }, h('b', {}, o.amber), h('span', {}, 'à surveiller')),
+      h('div', { class: 'kpi red' }, h('b', {}, o.red), h('span', {}, 'à corriger'))),
+    q, results,
+    h('div', { class: 'section' }, 'Équipes'),
+    h('div', { class: 'teams' }, o.teams.map((t) => h('a', { class: 'team', href: `#/staff/${t.id}` }, h('b', {}, t.label), bar(t), h('div', { class: 'muted small' }, `${t.total} pers. · ${t.green} ✓ · ${t.amber} ⚠ · ${t.red} ✕`), !t.lead ? h('div', { class: 'small', style: { color: 'var(--amber-fg)' } }, "⚠ pas d'adresse chef d'équipe") : null))),
+    h('div', { class: 'section' }, 'Prochaines échéances (60 jours)'),
+    o.deadlines.length ? h('div', { class: 'list' }, o.deadlines.map((x) => h('a', { class: 'li', href: `#/staff/${x.team_id}?e=${x.employee_id}` }, h('span', { class: `dot ${x.color}` }), h('div', { class: 'grow' }, h('b', {}, x.employee), h('small', {}, `${x.team} · ${x.label}`)), h('span', { class: `chip ${x.color}` }, `${fmtDate(x.day)} · ${relDays(x.days)}`)))) : h('p', { class: 'empty' }, 'Aucune échéance dans les 60 jours.'),
+    h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'dot green' }), 'conforme'), h('span', {}, h('i', { class: 'dot amber' }), 'à surveiller : échéance < 90 j ou à renseigner'), h('span', {}, h('i', { class: 'dot red' }), 'expiré ou non conforme'), h('span', {}, h('i', { class: 'dot gray' }), 'N/A ou cas particulier')));
+}
+
+function outlook(to, emp, label, when, team) {
+  const subject = `Relance document H&S — ${emp} (${team})`;
+  const body = `Bonjour,\n\nMerci de bien vouloir mettre à jour le document suivant pour ${emp} :\n${label}${when ? ` — ${when}` : ''}\n\nLe document est à déposer sur le SharePoint.\n\nMerci,\nAlexis Muffat`;
+  return `https://outlook.office.com/mail/deeplink/compose?to=${encodeURIComponent(to || '')}&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+}
+
+async function editCell(t, e, f) {
+  const c = e.cells[f.id] || {}, cur = c.value || '';
+  let input, mode, dateIn, ovIn;
+  const link = h('input', { type: 'url', placeholder: 'https://davidlloyd.sharepoint.com/…', value: c.link || '' });
+  const body = h('div', {}, h('p', { class: 'muted', style: { marginTop: 0 } }, `${e.name} · ${t.label}`));
+  if (f.type === 'status' || f.type === 'quarter') {
+    const opts = f.type === 'status' ? STATUS_OPTIONS : QUARTER_OPTIONS;
+    const v = f.type === 'quarter' ? normQuarter(cur) : cur;
+    input = h('select', {}, h('option', { value: '' }, '— vide —'), [...opts, ...(v && !opts.includes(v) ? [v] : [])].map((o) => h('option', { value: o, selected: o === v }, o)));
+    body.append(field(f.type === 'status' ? 'Statut' : 'Trimestre', input));
+  } else if (f.type === 'date') {
+    const d = parseDate(cur);
+    dateIn = h('input', { type: 'date', value: d ? isoDay(d) : '' });
+    ovIn = h('select', {}, h('option', { value: '' }, '— vide —'), [...DATE_OVERRIDES, ...(!d && cur && !DATE_OVERRIDES.includes(cur) ? [cur] : [])].map((o) => h('option', { value: o, selected: o === cur }, o)));
+    const wD = field("Date d'expiration", dateIn), wO = field('Cas particulier', ovIn);
+    mode = h('select', { onchange: () => { wD.style.display = mode.value === 'date' ? '' : 'none'; wO.style.display = mode.value === 'date' ? 'none' : ''; } },
+      h('option', { value: 'date', selected: !!d || !cur }, 'Date'), h('option', { value: 'ov', selected: !d && !!cur }, 'Cas particulier (stagiaire, N/A…)'));
+    body.append(field('Type de valeur', mode), wD, wO);
+    if (mode.value === 'date') wO.style.display = 'none'; else wD.style.display = 'none';
+  } else { input = h('input', { value: cur }); body.append(field('Valeur', input)); }
+  body.append(field('Lien vers le document (SharePoint)', link, 'Le scan reste sur le SharePoint DL : colle ici le lien de partage.'));
+  if (c.updated_at) body.append(h('p', { class: 'muted small' }, `Modifié le ${fmtDateTime(c.updated_at)}${c.upd_initials ? ` par ${c.upd_initials}` : ''}`));
+  await modal(f.label, body, [{ label: 'Annuler' }, { label: 'Enregistrer', class: 'primary', onclick: async () => {
+    const value = f.type === 'date' ? (mode.value === 'date' ? dateIn.value : ovIn.value) : input.value;
+    await api('/api/staff/cell', { method: 'PUT', body: { employee_id: e.id, field_id: f.id, value, link: link.value.trim() } });
+    toast('Enregistré', 'good'); emit('refresh');
+  } }]);
+}
+
+async function editEmployee(teams, t, e) {
+  const name = h('input', { value: e?.name || '' }), team = h('select', {}, teams.map((x) => h('option', { value: x.id, selected: x.id === t.id }, x.label)));
+  const note = h('textarea', { value: e?.note || '', placeholder: 'Remarque (facultatif)' });
+  const body = h('div', {}, field('Prénom Nom', name), e ? field('Équipe', team, 'En changeant d\'équipe, les colonnes communes (CPE, DBS…) suivent le salarié.') : null, e ? field('Remarque', note) : null);
+  const acts = [{ label: 'Annuler' }];
+  if (e) acts.unshift({ label: 'Retirer du suivi', class: 'danger', onclick: async () => {
+    if (!confirm(`Retirer ${e.name} du suivi (départ du club) ?`)) return false;
+    await api(`/api/staff/employees/${e.id}`, { method: 'DELETE' }); toast('Salarié retiré'); emit('refresh');
+  } });
+  acts.push({ label: e ? 'Enregistrer' : 'Ajouter', class: 'primary', onclick: async () => {
+    if (!name.value.trim()) { toast('Nom obligatoire', 'bad'); return false; }
+    if (e) await api(`/api/staff/employees/${e.id}`, { method: 'PUT', body: { name: name.value, team_id: Number(team.value), note: note.value } });
+    else await api('/api/staff/employees', { method: 'POST', body: { team_id: t.id, name: name.value } });
+    toast('Enregistré', 'good'); emit('refresh');
+  } });
+  await modal(e ? 'Modifier le salarié' : `Ajouter dans ${t.label}`, body, acts);
+}
+
+async function recapPreview(t) {
+  const r = await api(`/api/staff/recap/${t.id}`);
+  const frame = h('div', { class: 'mailprev', html: r.html });
+  await modal(`Récap — ${t.label}`, h('div', {}, h('p', { class: 'muted', style: { marginTop: 0 } }, r.to ? `Destinataire : ${r.to}` : "⚠ Aucune adresse de chef d'équipe : renseigne-la dans Réglages › Équipes."), h('p', {}, h('b', {}, r.subject)), frame),
+    [{ label: 'Fermer' }, r.to ? { label: 'Envoyer maintenant', class: 'primary', onclick: async () => {
+      const x = await api('/api/staff/recap', { method: 'POST', body: { team_id: t.id } });
+      const res = x.res.find((y) => y.team === t.label) || {};
+      if (res.error) throw new Error(res.error);
+      toast('Récap envoyé', 'good');
+    } } : null].filter(Boolean), { wide: true });
+}
+
+export async function viewTeam(id, params) {
+  const { teams } = await load();
+  const t = teams.find((x) => x.id === id);
+  if (!t) return h('p', { class: 'empty' }, 'Équipe introuvable.');
+  const focus = Number(params.get('e')) || null;
+  const q = h('input', { type: 'search', placeholder: 'Rechercher un nom…', style: { maxWidth: '260px' } });
+  const tbody = h('tbody');
+  const rows = t.employees.map((e) => {
+    const g = globalStatus(t.fields, e.cells), nd = nextDeadline(t.fields, e.cells);
+    const tr = h('tr', { 'data-n': e.name.toLowerCase(), style: e.id === focus ? { outline: '2px solid var(--accent)' } : {} },
+      h('td', { class: 'name' }, isAdmin() ? h('a', { href: '#', style: { color: 'inherit', textDecoration: 'none' }, onclick: (ev) => { ev.preventDefault(); editEmployee(teams, t, e); } }, e.name) : e.name, e.note ? h('span', { class: 'muted', title: e.note }, ' ⓘ') : null),
+      t.fields.map((f) => {
+        const c = e.cells[f.id], r = evalCell(f.type, c?.value);
+        return h('td', {}, h('span', { class: `chip ${r.color} ${isAdmin() ? 'click' : ''}`, title: c?.updated_at ? `Modifié le ${fmtDateTime(c.updated_at)}` : '', onclick: isAdmin() ? () => editCell(t, e, f) : null }, r.text),
+          c?.link ? h('a', { class: 'lnk', href: c.link, target: '_blank', rel: 'noopener', title: 'Ouvrir le document' }, '🔗') : null);
+      }),
+      h('td', {}, nd ? [h('span', { class: `chip ${nd.color}` }, fmtDate(isoDay(nd.date))), h('span', { class: 'muted small' }, ` ${nd.label}`)] : h('span', { class: 'chip gray' }, '—')),
+      h('td', {}, h('span', { class: `pill ${g}` }, GL[g])),
+      h('td', {}, nd || g !== 'green' ? h('a', { class: 'btn small', target: '_blank', rel: 'noopener', title: "Préparer un e-mail Outlook au chef d'équipe",
+        href: outlook(t.lead_email, e.name, nd ? nd.label : 'documents H&S', nd ? `échéance ${fmtDate(isoDay(nd.date))}` : '', t.label) }, '✉ Relancer') : null));
+    return tr;
+  });
+  tbody.append(...rows);
+  q.addEventListener('input', () => { const s = q.value.toLowerCase(); rows.forEach((r) => { r.style.display = r.dataset.n.includes(s) ? '' : 'none'; }); });
+  const table = h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', { class: 'name' }, 'Nom'), t.fields.map((f) => h('th', {}, f.label)), h('th', {}, 'Prochaine échéance'), h('th', {}, 'Statut'), h('th', {}, ''))),
+    t.employees.length ? tbody : h('tbody', {}, h('tr', {}, h('td', { colspan: t.fields.length + 4, class: 'empty' }, 'Aucun salarié dans cette équipe.')))));
+  setTimeout(() => { if (focus) document.querySelector('tr[style*="outline"]')?.scrollIntoView({ block: 'center' }); }, 50);
+  return h('div', {},
+    h('div', { class: 'topline' }, h('h1', {}, t.label), h('span', { class: 'spacer' }),
+      t.lead_email ? h('span', { class: 'muted small' }, `Chef d'équipe : ${t.lead_name || ''} ${t.lead_email}`) : h('span', { class: 'chip amber' }, "Pas d'adresse chef d'équipe")),
+    teamTabs(teams, t.id),
+    h('div', { class: 'row', style: { marginBottom: '10px' } }, q, h('span', { class: 'spacer' }),
+      isAdmin() ? h('button', { class: 'btn', onclick: () => recapPreview(t) }, '📧 Récap de l\'équipe') : null,
+      isAdmin() ? h('button', { class: 'btn primary', onclick: () => editEmployee(teams, t, null) }, '+ Ajouter') : null),
+    table,
+    isAdmin() ? h('p', { class: 'muted small' }, 'Clique sur une case pour la modifier et y coller le lien SharePoint du document. Clique sur un nom pour le modifier ou le retirer du suivi.') : null);
+}

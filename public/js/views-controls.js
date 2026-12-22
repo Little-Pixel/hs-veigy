@@ -1,0 +1,122 @@
+import { h, api, state, toast, modal, field, isAdmin, download, fmtDate, fmtDateTime, emit } from './core.js';
+import { ctlStatus } from './views-home.js';
+
+const PER = () => state.info.periodicities;
+const placeholdersHelp = () => h('div', { class: 'help' }, h('b', {}, 'Balises à placer dans tes modèles Word ou Excel'),
+  h('ul', { style: { margin: '6px 0 4px', paddingLeft: '18px' } }, state.info.placeholders.map(([k, d]) => h('li', {}, h('code', {}, k), ` : ${d}`))),
+  h('div', { class: 'muted' }, 'Dans Excel, une cellule qui contient uniquement une balise de date ({{LUNDI}}, {{JOUR1}}…) devient une vraie date : son format et les formules qui en dépendent sont conservés. Pour un PDF, la période est ajoutée en tampon sur chaque page.'));
+
+async function editControl(c) {
+  const name = h('input', { value: c?.name || '', placeholder: 'ex. Test alarme incendie' });
+  const cat = h('input', { value: c?.category || '', placeholder: 'ex. Sécurité incendie', list: 'cats' });
+  const per = h('select', {}, Object.entries(PER()).map(([k, v]) => h('option', { value: k, selected: (c?.periodicity || 'monthly') === k }, v)));
+  const off = h('input', { type: 'number', min: 0, max: 31, value: c?.offset_days ?? 0 });
+  const hour = h('input', { type: 'number', min: 0, max: 23, value: c?.gen_hour ?? 6 });
+  const rec = h('input', { value: c?.recipients || '', placeholder: 'vide = adresses de Réglages › E-mail' });
+  const ins = h('textarea', { value: c?.instructions || '', placeholder: 'Rappel inclus dans l\'e-mail (ex. « Tester le déclencheur n°… et noter le résultat »)' });
+  const stamp = h('input', { value: c?.pdf_stamp || 'Période : {{PERIODE}}' });
+  const pos = h('select', {}, ['haut-droite', 'haut-gauche', 'bas-droite', 'bas-gauche'].map((p) => h('option', { value: p, selected: (c?.pdf_pos || 'haut-droite') === p }, p)));
+  const active = h('input', { type: 'checkbox', checked: c ? !!c.active : true });
+  const body = h('div', {}, field('Nom du contrôle', name), field('Catégorie', cat),
+    h('div', { class: 'row' }, h('div', { style: { flex: 1 } }, field('Périodicité', per)), h('div', { style: { width: '120px' } }, field('Heure d\'envoi', hour))),
+    field("Jours d'avance", off, '0 = le document part le premier jour de la période. 3 = trois jours avant, pour l\'imprimer à l\'avance.'),
+    field('Destinataires', rec, 'Plusieurs adresses séparées par des virgules.'), field('Consigne', ins),
+    h('details', {}, h('summary', { class: 'muted small' }, 'Options pour un modèle PDF'), field('Texte du tampon', stamp), field('Position', pos)),
+    c ? h('label', { class: 'check' }, active, 'Contrôle actif (envois automatiques)') : null);
+  const acts = [{ label: 'Annuler' }];
+  if (c) acts.unshift({ label: 'Supprimer', class: 'danger', onclick: async () => {
+    if (!confirm('Supprimer ce contrôle ? (impossible s\'il a déjà des documents archivés : il sera alors seulement désactivé)')) return false;
+    try { await api(`/api/controls/${c.id}?definitif=1`, { method: 'DELETE' }); toast('Contrôle supprimé'); location.hash = '#/controles'; }
+    catch { await api(`/api/controls/${c.id}`, { method: 'DELETE' }); toast('Contrôle désactivé (archives conservées)'); emit('refresh'); }
+  } });
+  acts.push({ label: 'Enregistrer', class: 'primary', onclick: async () => {
+    const b = { name: name.value, category: cat.value, periodicity: per.value, offset_days: off.value, gen_hour: hour.value, recipients: rec.value, instructions: ins.value, pdf_stamp: stamp.value, pdf_pos: pos.value, active: active.checked };
+    if (c) { await api(`/api/controls/${c.id}`, { method: 'PUT', body: b }); toast('Enregistré', 'good'); emit('refresh'); }
+    else { const r = await api('/api/controls', { method: 'POST', body: b }); toast('Contrôle créé : dépose maintenant le modèle', 'good'); location.hash = `#/controles/${r.id}`; }
+  } });
+  await modal(c ? 'Modifier le contrôle' : 'Nouveau contrôle', body, acts);
+}
+
+export async function viewControls() {
+  const list = await api('/api/controls');
+  const cats = [...new Set(list.map((c) => c.category || 'Autres'))];
+  return h('div', {},
+    h('datalist', { id: 'cats' }, cats.map((c) => h('option', { value: c }))),
+    h('div', { class: 'topline' }, h('h1', {}, 'Contrôles du bâtiment'), h('span', { class: 'spacer' }), isAdmin() ? h('button', { class: 'btn primary', onclick: () => editControl(null) }, '+ Nouveau contrôle') : null),
+    list.length ? cats.map((cat) => [h('div', { class: 'section' }, cat), h('div', { class: 'list' }, list.filter((c) => (c.category || 'Autres') === cat).map((c) => {
+      const st = ctlStatus(c);
+      return h('a', { class: 'li', href: `#/controles/${c.id}`, style: c.active ? {} : { opacity: 0.55 } }, h('span', { class: `dot ${st.color}` }),
+        h('div', { class: 'grow' }, h('b', {}, c.name, c.active ? '' : ' (désactivé)'), h('small', {}, `${PER()[c.periodicity]} · ${c.file_name || 'pas de modèle'} · période en cours : ${c.current_period.label}`)),
+        h('span', { class: `chip ${st.color}` }, st.text));
+    }))]) : h('div', { class: 'card' }, h('p', {}, 'Aucun contrôle pour l\'instant.'), h('p', { class: 'muted' }, 'Un contrôle = un document type (Word, Excel ou PDF) que l\'appli date automatiquement à chaque période, t\'envoie par e-mail prêt à imprimer, puis archive avec la version complétée.')),
+    h('div', { style: { marginTop: '18px' } }, placeholdersHelp()));
+}
+
+async function completeRun(r) {
+  const file = h('input', { type: 'file', accept: '.pdf,.jpg,.jpeg,.png,.docx,.xlsx' });
+  const comment = h('textarea', { value: r.comment || '', placeholder: 'Remarque (ex. « déclencheur 4 HS, OT créé »)' });
+  await modal(`Période ${r.period} — contrôle effectué`, h('div', {}, field('Document complété (scan ou photo)', file, 'Facultatif, mais recommandé pour l\'archive et les audits.'), field('Commentaire', comment)),
+    [{ label: 'Annuler' }, { label: 'Marquer comme fait', class: 'primary', onclick: async () => {
+      const fd = new FormData(); fd.append('comment', comment.value); if (file.files[0]) fd.append('file', file.files[0]);
+      await api(`/api/runs/${r.id}/complete`, { method: 'POST', form: fd }); toast('Contrôle archivé', 'good'); emit('refresh');
+    } }]);
+}
+
+export async function viewControl(id) {
+  const list = await api('/api/controls'), c = list.find((x) => x.id === id);
+  if (!c) return h('p', { class: 'empty' }, 'Contrôle introuvable.');
+  const st = ctlStatus(c), today = new Date().toISOString().slice(0, 10);
+  const upload = h('input', { type: 'file', accept: '.docx,.xlsx,.pdf', style: { display: 'none' }, onchange: async () => {
+    const f = upload.files[0]; if (!f) return;
+    const fd = new FormData(); fd.append('file', f);
+    try {
+      const r = await api(`/api/controls/${c.id}/template`, { method: 'POST', form: fd });
+      toast(r.file_type === 'pdf' ? 'Modèle PDF enregistré (la période sera ajoutée en tampon)' : r.placeholders.length ? `Modèle enregistré — balises trouvées : ${r.placeholders.join(', ')}` : 'Modèle enregistré, mais aucune balise {{…}} trouvée : le document sera envoyé sans changement de date.', r.placeholders.length || r.file_type === 'pdf' ? 'good' : 'bad');
+      emit('refresh');
+    } catch (e) { toast(e.message, 'bad'); }
+  } });
+  const pdate = h('input', { type: 'date', value: today, style: { width: '170px' } });
+  const runRow = (r) => {
+    const late = !r.completed_at && r.generated_at && r.end_day < today;
+    return h('tr', {},
+      h('td', {}, h('b', {}, r.period), h('div', { class: 'muted small' }, `${fmtDate(r.start_day)} → ${fmtDate(r.end_day)}`)),
+      h('td', {}, r.generated_at ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/file`); } }, `⬇ ${fmtDateTime(r.generated_at)}`) : '—'),
+      h('td', {}, r.mailed_at ? h('span', { class: 'chip green' }, `envoyé ${fmtDateTime(r.mailed_at)}`) : r.mail_error ? h('span', { class: 'chip red', title: r.mail_error }, 'échec envoi') : h('span', { class: 'chip gray' }, 'non envoyé')),
+      h('td', {}, r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}`),
+        r.completed_file ? h('a', { class: 'lnk', href: '#', title: 'Document complété', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/completed`); } }, ' 📎') : null]
+        : h('span', { class: `chip ${late ? 'red' : 'amber'}` }, late ? 'non complété' : 'à compléter')),
+      h('td', { style: { whiteSpace: 'normal', maxWidth: '260px' }, class: 'small' }, r.comment || ''),
+      h('td', {}, isAdmin() ? h('div', { class: 'row' },
+        !r.completed_at && r.generated_at ? h('button', { class: 'btn small primary', onclick: () => completeRun(r) }, '✓ Fait') : null,
+        r.completed_at ? h('button', { class: 'btn small', onclick: () => completeRun(r) }, 'Modifier') : null,
+        r.completed_at ? h('button', { class: 'btn small ghost', onclick: async () => { await api(`/api/runs/${r.id}/uncomplete`, { method: 'POST', body: {} }); emit('refresh'); } }, 'Rouvrir') : null,
+        r.generated_at ? h('button', { class: 'btn small ghost', title: 'Renvoyer par e-mail', onclick: async () => { try { await api(`/api/runs/${r.id}/mail`, { method: 'POST', body: {} }); toast('E-mail envoyé', 'good'); emit('refresh'); } catch (e) { toast(e.message, 'bad'); } } }, '✉') : null) : null));
+  };
+  return h('div', {},
+    h('div', { class: 'topline' }, h('a', { class: 'btn ghost', href: '#/controles' }, '←'), h('h1', {}, c.name), h('span', { class: `chip ${st.color}` }, st.text), h('span', { class: 'spacer' }),
+      isAdmin() ? h('button', { class: 'btn', onclick: () => editControl(c) }, '✎ Modifier') : null),
+    h('div', { class: 'grid g2' },
+      h('div', { class: 'card' }, h('h3', {}, 'Programmation'),
+        h('dl', { class: 'kv' }, h('dt', {}, 'Catégorie'), h('dd', {}, c.category || '—'), h('dt', {}, 'Périodicité'), h('dd', {}, PER()[c.periodicity]),
+          h('dt', {}, 'Période en cours'), h('dd', {}, c.current_period.label),
+          h('dt', {}, 'Prochain envoi'), h('dd', {}, c.active && c.has_template ? `${fmtDateTime(c.next_generation.at)} (${c.next_generation.label})` : c.active ? 'en attente du modèle' : 'contrôle désactivé'),
+          h('dt', {}, 'Destinataires'), h('dd', {}, c.recipients || 'adresses de Réglages › E-mail'),
+          c.instructions ? [h('dt', {}, 'Consigne'), h('dd', {}, c.instructions)] : null)),
+      h('div', { class: 'card' }, h('h3', {}, 'Modèle'),
+        c.has_template ? h('div', { class: 'li' }, h('span', {}, { docx: '📝', xlsx: '📊', pdf: '📄' }[c.file_type]), h('div', { class: 'grow' }, h('b', {}, c.file_name), h('small', {}, c.file_type === 'pdf' ? `Tampon : ${c.pdf_stamp} (${c.pdf_pos})` : 'Les balises {{…}} sont remplacées à chaque période')),
+          h('button', { class: 'btn small', onclick: () => download(`/api/controls/${c.id}/template`) }, '⬇')) : h('p', { class: 'muted' }, 'Aucun modèle déposé.'),
+        isAdmin() ? h('div', { class: 'row', style: { marginTop: '10px' } }, upload, h('button', { class: 'btn', onclick: () => upload.click() }, c.has_template ? '⇪ Remplacer le modèle' : '⇪ Déposer le modèle')) : null,
+        isAdmin() && c.has_template ? h('div', { style: { marginTop: '12px', borderTop: '1px solid var(--border)', paddingTop: '12px' } },
+          h('div', { class: 'muted small', style: { marginBottom: '6px' } }, 'Période contenant le :'),
+          h('div', { class: 'row' }, pdate,
+            h('button', { class: 'btn', onclick: () => download(`/api/controls/${c.id}/preview?date=${pdate.value}`) }, '👁 Aperçu'),
+            h('button', { class: 'btn primary', onclick: async () => {
+              if (!confirm('Générer le document de cette période, l\'archiver et l\'envoyer par e-mail ?')) return;
+              const r = await api(`/api/controls/${c.id}/generate`, { method: 'POST', body: { date: pdate.value, mail: true } }).catch((e) => { toast(e.message, 'bad'); });
+              if (r) { toast(r.mail_error ? `Document archivé, mais e-mail non envoyé : ${r.mail_error}` : 'Document généré et envoyé', r.mail_error ? 'bad' : 'good'); emit('refresh'); }
+            } }, 'Générer et envoyer'))) : null)),
+    h('div', { class: 'section' }, 'Archive'),
+    c.runs.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Période', 'Document généré', 'E-mail', 'Réalisation', 'Commentaire', ''].map((x) => h('th', {}, x)))), h('tbody', {}, c.runs.map(runRow))))
+      : h('p', { class: 'empty' }, 'Aucun document généré pour l\'instant.'),
+    h('div', { style: { marginTop: '18px' } }, placeholdersHelp()));
+}
