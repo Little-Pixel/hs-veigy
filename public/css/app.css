@@ -178,3 +178,14 @@ tr:last-child td{border-bottom:0} tbody tr:hover td{background:#fafbf9} tbody tr
 .fl{display:grid;grid-template-columns:40% 1fr;gap:8px;align-items:center;font-size:14px}
 .fl span{color:var(--muted)}
 input.all,select.all{border-style:dashed}
+/* Audit */
+.li.click,.li.apt{cursor:pointer} .li.click:hover{border-color:var(--green-dot)}
+.li.apt{align-items:flex-start} .li.apt .dot{margin-top:6px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+.chips .chip{max-width:260px}
+.num{font-variant-numeric:tabular-nums}
+.li.wrap{flex-wrap:wrap}
+.attest{display:flex;gap:6px;flex-wrap:wrap;align-items:center;width:100%;padding-left:19px}
+.attest input{flex:1 1 180px;min-width:0;padding:5px 8px;font-size:13px}
+details summary{cursor:pointer;margin:4px 0}
+.card h3{margin:0 0 10px;font-size:1rem}

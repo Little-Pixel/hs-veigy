@@ -15,6 +15,8 @@ import { exportStaff } from './export.js';
 import { mailSettings, saveMailSettings, sendMail, wrapHtml, adminRecipients } from './mail.js';
 import { startJobs } from './jobs.js';
 import * as VF from './verify.js';
+import * as AU from './audit.js';
+import { exportAudit } from './audit-export.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 8091);
@@ -123,6 +125,7 @@ app.get('/api/home', { preHandler: viewer }, async () => {
   return { staff: o, controls: controls.map((c) => ({ id: c.id, name: c.name, category: c.category, periodicity: c.periodicity, has_template: c.has_template, current_period: c.current_period, current: c.current && { generated_at: c.current.generated_at, completed_at: c.current.completed_at, id: c.current.id }, overdue: c.overdue, next_generation: c.next_generation, to_sign: c.to_sign, sign_required: c.sign_required })),
     reminders: { on: s.staff_reminders_on === '1', weekly_day: s.staff_weekly_day, weekly_hour: s.staff_weekly_hour, last_weekly: meta('staff_weekly_last'), last_alert: meta('staff_alert_last'), pending_alerts: ST.pendingAlerts().length },
     mail_ready: !!meta('smtp_host'),
+    audit: (() => { try { const a = AU.state(); return a && { ...a.summary, title: a.title, soon: Object.values(a.docs).filter((d) => d.status !== 'green').length }; } catch { return null; } })(),
     mails: db.prepare('SELECT at, kind, recipients, ok, detail FROM mail_log ORDER BY id DESC LIMIT 8').all() };
 });
 
@@ -457,6 +460,65 @@ app.post('/api/runs/:id/mail', { preHandler: admin }, async (req) => {
   const r = runById(req.params.id); if (!r) fail(404, 'Introuvable');
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(r.control_id), p = CT.periodOf(c.periodicity, new Date(`${r.start_day}T12:00:00`));
   await CT.mailRun(c, p, inArchive(r.file)); return { ok: true };
+});
+
+// ------------------------------------------------------------------ audit H&S
+app.get('/api/audit', { preHandler: viewer }, async () => AU.state() || { empty: true });
+app.post('/api/audit/catalog', { preHandler: admin }, async (req) => {
+  let obj = null;
+  if (req.isMultipart()) { const f = await req.file(); if (!f) fail(400, 'Aucun fichier'); try { obj = JSON.parse((await f.toBuffer()).toString('utf8')); } catch { fail(400, 'Fichier JSON illisible'); } }
+  else obj = req.body;
+  try { const c = AU.saveCatalog(obj); audit(req.user.id, 'référentiel d\'audit importé', { title: c.title, points: c.points.length }); return { ok: true, points: c.points.length }; }
+  catch (e) { fail(400, e.message); }
+});
+const PROOF_EXT = ['.pdf', '.jpg', '.jpeg', '.png', '.docx', '.xlsx', '.doc', '.xls', '.msg', '.eml'];
+const dayOrNull = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null);
+app.post('/api/audit/evidence', { preHandler: admin }, async (req) => {
+  const cat = AU.catalog(); if (!cat) fail(400, 'Importe d\'abord le référentiel');
+  const v = {}; let upload = null;
+  if (req.isMultipart()) {
+    for await (const part of req.parts()) {
+      if (part.type === 'file') {
+        const ext = path.extname(part.filename).toLowerCase();
+        if (!PROOF_EXT.includes(ext)) fail(400, 'Formats acceptés : PDF, images, Word, Excel, e-mail.');
+        const buf = await part.toBuffer(); if (buf.length) upload = { ext, buf, name: path.basename(part.filename).slice(0, 150) };
+      } else v[part.fieldname] = part.value;
+    }
+  } else Object.assign(v, req.body || {});
+  const key = str(v.doc_key, 60); if (!cat.documents[key]) fail(400, 'Document inconnu');
+  const url = str(v.url, 1000); if (url && !/^https:\/\//i.test(url)) fail(400, 'Le lien doit commencer par https://');
+  if (!upload && !url) fail(400, 'Joins un fichier ou colle un lien (SharePoint…)');
+  const docDate = dayOrNull(v.doc_date); if (!docDate) fail(400, 'Date du document manquante');
+  let file = null;
+  if (upload) { const f = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${upload.ext}`; fs.writeFileSync(path.join(AU.PROOF_DIR, f), upload.buf); file = f; }
+  const id = db.prepare('INSERT INTO audit_evidence (doc_key, label, doc_date, valid_until, file, file_name, url, note, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(key, str(v.label, 200) || cat.documents[key].label, docDate, dayOrNull(v.valid_until), file, upload?.name || null, url || null, str(v.note, 1000) || null, req.user.id, new Date().toISOString()).lastInsertRowid;
+  audit(req.user.id, 'justificatif d\'audit classé', { doc: key, id }); return { ok: true, id };
+});
+app.delete('/api/audit/evidence/:id', { preHandler: admin }, async (req) => {
+  const e = db.prepare('SELECT * FROM audit_evidence WHERE id = ? AND deleted_at IS NULL').get(req.params.id); if (!e) fail(404, 'Introuvable');
+  db.prepare('UPDATE audit_evidence SET deleted_at = ? WHERE id = ?').run(new Date().toISOString(), e.id);
+  audit(req.user.id, 'justificatif d\'audit retiré', { doc: e.doc_key, id: e.id }); return { ok: true };
+});
+app.get('/api/audit/evidence/:id/file', { preHandler: viewer }, async (req, reply) => {
+  const e = db.prepare('SELECT * FROM audit_evidence WHERE id = ?').get(req.params.id); if (!e?.file) fail(404, 'Introuvable');
+  const f = path.join(AU.PROOF_DIR, path.basename(e.file)); if (!fs.existsSync(f)) fail(404, 'Fichier introuvable');
+  return sendFile(reply, f, e.file_name || e.file);
+});
+app.post('/api/audit/attest', { preHandler: admin }, async (req) => {
+  const b = req.body || {}, cat = AU.catalog(), p = cat?.points.find((x) => x.id === b.point_id);
+  if (!p || !p.attest?.[int(b.idx, -1)]) fail(400, 'Vérification inconnue');
+  try { AU.setAttest(p.id, int(b.idx), str(b.status, 10), str(b.note, 500), req.user.id); } catch (e) { fail(400, e.message); }
+  return { ok: true };
+});
+app.post('/api/audit/point', { preHandler: admin }, async (req) => {
+  const b = req.body || {}, p = AU.catalog()?.points.find((x) => x.id === b.point_id); if (!p) fail(400, 'Point inconnu');
+  AU.setPoint(p.id, !!b.na, str(b.note, 1000), req.user.id); return { ok: true };
+});
+app.get('/api/audit/export.xlsx', { preHandler: viewer }, async (req, reply) => {
+  const st = AU.state(); if (!st) fail(400, 'Aucun référentiel');
+  const base = `${req.protocol}://${req.headers.host}`;
+  return sendFile(reply, Buffer.from(await exportAudit(st, base)), `Dossier_audit_HS_${new Date().toISOString().slice(0, 10)}.xlsx`);
 });
 
 // ------------------------------------------------------------------ administration

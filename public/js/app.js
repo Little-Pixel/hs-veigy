@@ -3,12 +3,14 @@ import { viewHome } from './views-home.js';
 import { viewStaff, viewTeam } from './views-staff.js';
 import { viewControls, viewControl } from './views-controls.js';
 import { viewAdmin, viewAccount } from './views-admin.js';
+import { viewAudit } from './views-audit.js';
 
 const root = document.getElementById('app');
 const NAV = [
   ['#/', '🏠', 'Accueil', () => true],
   ['#/staff', '🛡️', 'Staff', () => true],
   ['#/controles', '📋', 'Contrôles', () => true],
+  ['#/audit', '✅', 'Audit', () => true],
   ['#/admin', '⚙️', 'Réglages', isAdmin],
   ['#/compte', '👤', 'Compte', () => true],
 ];
@@ -59,6 +61,7 @@ async function route() {
     if (!parts.length) view = await viewHome();
     else if (parts[0] === 'staff') view = parts[1] ? await viewTeam(Number(parts[1]), params) : await viewStaff();
     else if (parts[0] === 'controles') view = parts[1] ? await viewControl(Number(parts[1]), params) : await viewControls();
+    else if (parts[0] === 'audit') view = await viewAudit(parts[1] || 'points');
     else if (parts[0] === 'admin' && isAdmin()) view = await viewAdmin(parts[1] || 'equipes', params);
     else if (parts[0] === 'compte') view = await viewAccount();
     else view = h('p', { class: 'empty' }, 'Page introuvable.');
