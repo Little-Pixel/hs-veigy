@@ -64,3 +64,30 @@ export const isAdmin = () => state.me?.role === 'admin';
 export function download(url) { const a = h('a', { href: url, download: '' }); document.body.append(a); a.click(); a.remove(); }
 export function field(label, input, hint) { return h('label', { class: 'field' }, h('span', {}, label), input, hint ? h('small', { class: 'muted' }, hint) : null); }
 export const chip = (color, text, attrs = {}) => h('span', { class: `chip ${color}`, ...attrs }, text);
+
+// Zone de signature manuscrite (doigt, stylet, souris). Retourne { el, isEmpty, toDataURL, clear }.
+export function sigPad() {
+  const cv = h('canvas', { class: 'sigpad' }), ctx = cv.getContext('2d');
+  let drawing = false, empty = true, last = null;
+  const fit = () => { const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1; if (!r.width) return; cv.width = r.width * d; cv.height = r.height * d; ctx.setTransform(d, 0, 0, d, 0, 0); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#13235b'; };
+  const pos = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top, p: e.pressure || 0.5 }; };
+  cv.addEventListener('pointerdown', (e) => { if (cv.width === 0) fit(); drawing = true; last = pos(e); cv.setPointerCapture(e.pointerId); e.preventDefault(); });
+  cv.addEventListener('pointermove', (e) => {
+    if (!drawing) return; const p = pos(e);
+    ctx.lineWidth = 1.4 + (e.pointerType === 'pen' ? p.p * 2.6 : 1.4);
+    ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.quadraticCurveTo(last.x, last.y, (last.x + p.x) / 2, (last.y + p.y) / 2); ctx.lineTo(p.x, p.y); ctx.stroke();
+    last = p; empty = false; e.preventDefault();
+  });
+  const up = () => { drawing = false; };
+  cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+  setTimeout(fit, 30);
+  const clear = () => { ctx.clearRect(0, 0, cv.width, cv.height); empty = true; };
+  const el = h('div', { class: 'sigwrap' }, cv, h('div', { class: 'row', style: { marginTop: '4px' } }, h('span', { class: 'muted small' }, 'Signe dans le cadre (doigt, stylet ou souris)'), h('span', { class: 'spacer' }), h('button', { class: 'btn small ghost', onclick: (e) => { e.preventDefault(); clear(); } }, 'Effacer')));
+  return { el, clear, isEmpty: () => empty, toDataURL: () => cv.toDataURL('image/png') };
+}
+// Fenêtre de signature : retourne l'image PNG (data URL) ou null.
+export async function askSignature(title, intro) {
+  const pad = sigPad();
+  return modal(title, h('div', {}, intro ? h('p', { class: 'muted', style: { marginTop: 0 } }, intro) : null, pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`)),
+    [{ label: 'Annuler' }, { label: '✍ Signer', class: 'primary', onclick: () => { if (pad.isEmpty()) { toast('Signe dans le cadre', 'bad'); return false; } return pad.toDataURL(); } }]);
+}

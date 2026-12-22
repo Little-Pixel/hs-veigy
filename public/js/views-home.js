@@ -4,6 +4,7 @@ const PER = { weekly: 'hebdo', monthly: 'mensuel', quarterly: 'trimestriel', sem
 const JOURS = ['', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
 export function ctlStatus(c) {
   if (!c.has_template) return { color: 'gray', text: 'Modèle à déposer' };
+  if (c.to_sign?.length) return { color: 'amber', text: `${c.to_sign.length} document(s) à signer` };
   if (c.overdue.length) return { color: 'red', text: `${c.overdue.length} période(s) non complétée(s)` };
   if (c.current?.completed_at) return { color: 'green', text: 'Fait pour la période' };
   if (c.current?.generated_at) return { color: 'amber', text: `À compléter avant le ${fmtDate(c.current_period.end)}` };
@@ -18,6 +19,7 @@ export async function viewHome() {
   const noLead = s.teams.filter((t) => !t.lead && t.total);
   if (noLead.length && isAdmin()) alerts.push(h('a', { class: 'li', href: '#/admin/equipes' }, h('span', { class: 'dot amber' }), h('div', { class: 'grow' }, h('b', {}, `${noLead.length} équipe(s) sans adresse de chef d'équipe`), h('small', {}, noLead.map((t) => t.label).join(' · ')))));
   const late = d.controls.filter((c) => c.overdue.length);
+  for (const c of d.controls.filter((x) => x.to_sign?.length)) alerts.push(h('a', { class: 'li', href: `#/controles/${c.id}` }, h('span', { class: 'dot amber' }), h('div', { class: 'grow' }, h('b', {}, `✍ ${c.name} : à signer`), h('small', {}, c.to_sign.join(' · ')))));
   for (const c of late) alerts.push(h('a', { class: 'li', href: `#/controles/${c.id}` }, h('span', { class: 'dot red' }), h('div', { class: 'grow' }, h('b', {}, `${c.name} : ${c.overdue.length} période(s) non complétée(s)`), h('small', {}, c.overdue.join(' · ')))));
 
   const bar = (t) => h('div', { class: 'bar' }, ['green', 'amber', 'red'].map((k) => h('i', { style: { width: `${t.total ? (t[k] / t.total) * 100 : 0}%`, background: `var(--${k}-dot)` } })));

@@ -120,7 +120,7 @@ app.get('/api/me', { preHandler: guard('viewer', { allowMustChange: true }) }, a
 app.get('/api/home', { preHandler: viewer }, async () => {
   const o = ST.overview(), controls = CT.controlsState().filter((c) => c.active);
   const s = ST.reminderSettings();
-  return { staff: o, controls: controls.map((c) => ({ id: c.id, name: c.name, category: c.category, periodicity: c.periodicity, has_template: c.has_template, current_period: c.current_period, current: c.current && { generated_at: c.current.generated_at, completed_at: c.current.completed_at, id: c.current.id }, overdue: c.overdue, next_generation: c.next_generation })),
+  return { staff: o, controls: controls.map((c) => ({ id: c.id, name: c.name, category: c.category, periodicity: c.periodicity, has_template: c.has_template, current_period: c.current_period, current: c.current && { generated_at: c.current.generated_at, completed_at: c.current.completed_at, id: c.current.id }, overdue: c.overdue, next_generation: c.next_generation, to_sign: c.to_sign, sign_required: c.sign_required })),
     reminders: { on: s.staff_reminders_on === '1', weekly_day: s.staff_weekly_day, weekly_hour: s.staff_weekly_hour, last_weekly: meta('staff_weekly_last'), last_alert: meta('staff_alert_last'), pending_alerts: ST.pendingAlerts().length },
     mail_ready: !!meta('smtp_host'),
     mails: db.prepare('SELECT at, kind, recipients, ok, detail FROM mail_log ORDER BY id DESC LIMIT 8').all() };
@@ -275,17 +275,18 @@ function controlFields(b, c = {}) {
     offset_days: Math.max(0, Math.min(31, int(b.offset_days ?? c.offset_days, 0))), gen_hour: Math.max(0, Math.min(23, int(b.gen_hour ?? c.gen_hour, 6))),
     recipients, instructions: str(b.instructions ?? c.instructions, 1000), pdf_stamp: str(b.pdf_stamp ?? c.pdf_stamp ?? 'Période : {{PERIODE}}', 120) || 'Période : {{PERIODE}}',
     pdf_pos: ['haut-droite', 'haut-gauche', 'bas-droite', 'bas-gauche'].includes(b.pdf_pos) ? b.pdf_pos : (c.pdf_pos || 'haut-droite'),
-    active: b.active === undefined ? (c.active ?? 1) : (b.active ? 1 : 0), sort: int(b.sort ?? c.sort, 0) };
+    active: b.active === undefined ? (c.active ?? 1) : (b.active ? 1 : 0), sort: int(b.sort ?? c.sort, 0),
+    sign_required: b.sign_required === undefined ? (c.sign_required ?? 0) : (b.sign_required ? 1 : 0) };
 }
 app.post('/api/controls', { preHandler: admin }, async (req) => {
   const v = controlFields(req.body || {}); if (!v.name) fail(400, 'Nom obligatoire');
-  const id = db.prepare('INSERT INTO controls (name, category, periodicity, offset_days, gen_hour, recipients, instructions, pdf_stamp, pdf_pos, active, sort) VALUES (@name,@category,@periodicity,@offset_days,@gen_hour,@recipients,@instructions,@pdf_stamp,@pdf_pos,@active,@sort)').run(v).lastInsertRowid;
+  const id = db.prepare('INSERT INTO controls (name, category, periodicity, offset_days, gen_hour, recipients, instructions, pdf_stamp, pdf_pos, active, sort, sign_required) VALUES (@name,@category,@periodicity,@offset_days,@gen_hour,@recipients,@instructions,@pdf_stamp,@pdf_pos,@active,@sort,@sign_required)').run(v).lastInsertRowid;
   audit(req.user.id, 'contrôle créé', { name: v.name }); return { ok: true, id };
 });
 app.put('/api/controls/:id', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
   const v = controlFields(req.body || {}, c);
-  db.prepare('UPDATE controls SET name=@name, category=@category, periodicity=@periodicity, offset_days=@offset_days, gen_hour=@gen_hour, recipients=@recipients, instructions=@instructions, pdf_stamp=@pdf_stamp, pdf_pos=@pdf_pos, active=@active, sort=@sort WHERE id=@id').run({ ...v, id: c.id });
+  db.prepare('UPDATE controls SET name=@name, category=@category, periodicity=@periodicity, offset_days=@offset_days, gen_hour=@gen_hour, recipients=@recipients, instructions=@instructions, pdf_stamp=@pdf_stamp, pdf_pos=@pdf_pos, active=@active, sort=@sort, sign_required=@sign_required WHERE id=@id').run({ ...v, id: c.id });
   audit(req.user.id, 'contrôle modifié', { name: v.name }); return { ok: true };
 });
 app.post('/api/controls/:id/template', { preHandler: admin }, async (req) => {
@@ -309,6 +310,32 @@ app.post('/api/controls/:id/template', { preHandler: admin }, async (req) => {
   audit(req.user.id, 'modèle déposé', { control: c.name, file: f.filename });
   return { ok: true, file_type: ext, placeholders: found };
 });
+// Pack de contrôles : zip avec manifest.json + modèles (créé par Claude à partir des documents du club)
+app.post('/api/controls/import-pack', { preHandler: admin }, async (req) => {
+  const f = await req.file(); if (!f) fail(400, 'Fichier manquant');
+  const JSZip = (await import('jszip')).default; let zip;
+  try { zip = await JSZip.loadAsync(await f.toBuffer()); } catch { fail(400, 'Archive .zip illisible'); }
+  const man = JSON.parse(await zip.file('manifest.json')?.async('string') || 'null');
+  if (!man?.controls?.length) fail(400, 'manifest.json absent ou vide');
+  const out = [];
+  for (const m of man.controls) {
+    const v = controlFields(m); if (!v.name) continue;
+    const ex = db.prepare('SELECT * FROM controls WHERE name = ?').get(v.name);
+    const id = ex ? ex.id : db.prepare('INSERT INTO controls (name, category, periodicity, offset_days, gen_hour, recipients, instructions, pdf_stamp, pdf_pos, active, sort, sign_required) VALUES (@name,@category,@periodicity,@offset_days,@gen_hour,@recipients,@instructions,@pdf_stamp,@pdf_pos,@active,@sort,@sign_required)').run(v).lastInsertRowid;
+    if (ex) db.prepare('UPDATE controls SET category=@category, periodicity=@periodicity, offset_days=@offset_days, gen_hour=@gen_hour, instructions=@instructions, sign_required=@sign_required, sort=@sort WHERE id=@id').run({ ...v, id });
+    const file = m.file && zip.file(m.file);
+    if (file) {
+      const ext = path.extname(m.file).toLowerCase().slice(1);
+      if (['docx', 'xlsx', 'pdf'].includes(ext)) {
+        for (const e of ['docx', 'xlsx', 'pdf']) { try { fs.unlinkSync(path.join(TEMPLATE_DIR, `${id}.${e}`)); } catch { /* absent */ } }
+        fs.writeFileSync(path.join(TEMPLATE_DIR, `${id}.${ext}`), await file.async('nodebuffer'));
+        db.prepare('UPDATE controls SET file_type = ?, file_name = ? WHERE id = ?').run(ext, path.basename(m.file), id);
+      }
+    }
+    out.push({ name: v.name, updated: !!ex });
+  }
+  audit(req.user.id, 'pack de contrôles importé', { n: out.length }); return { ok: true, controls: out };
+});
 app.get('/api/controls/:id/template', { preHandler: viewer }, async (req, reply) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id);
   if (!c?.file_type || !fs.existsSync(CT.templatePath(c))) fail(404, 'Aucun modèle');
@@ -319,9 +346,7 @@ app.get('/api/controls/:id/preview', { preHandler: admin }, async (req, reply) =
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id);
   if (!c?.file_type || !fs.existsSync(CT.templatePath(c))) fail(404, 'Aucun modèle');
   const p = dateParam(req.query.date) ? CT.periodOf(c.periodicity, dateParam(req.query.date)) : CT.targetPeriod(c);
-  const vals = CT.placeholders(p), buf = fs.readFileSync(CT.templatePath(c));
-  const out = c.file_type === 'docx' ? await CT.fillDocx(buf, vals) : c.file_type === 'xlsx' ? await CT.fillXlsx(buf, vals) : await CT.fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos);
-  return sendFile(reply, out, `APERCU_${c.name}_${p.key}.${c.file_type}`);
+  return sendFile(reply, await CT.fillFor(c, p), `APERCU_${c.name}_${p.key}.${c.file_type}`);
 });
 app.post('/api/controls/:id/generate', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
@@ -330,6 +355,30 @@ app.post('/api/controls/:id/generate', { preHandler: admin }, async (req) => {
   try { run = await CT.generate(c, p, { mail: !!req.body?.mail, userId: req.user.id }); }
   catch (e) { if (!/Envoi|E-mail|destinataire/i.test(e.message)) throw e; mailError = e.message; run = db.prepare('SELECT * FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key); }
   return { ok: true, run, mail_error: mailError };
+});
+const sigPng = (d) => {
+  const m = String(d || '').match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) fail(400, 'Signature manquante');
+  const buf = Buffer.from(m[1], 'base64');
+  if (buf.length < 200 || buf.length > 600000 || buf.subarray(1, 4).toString() !== 'PNG') fail(400, 'Signature invalide');
+  return buf;
+};
+// Signature (à l'avance possible) d'une ou plusieurs périodes : le document signé part à l'heure prévue, ou tout de suite si l'heure est passée.
+app.post('/api/controls/:id/sign', { preHandler: admin }, async (req) => {
+  const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
+  const png = sigPng(req.body?.signature), dates = (Array.isArray(req.body?.dates) ? req.body.dates : []).slice(0, 12);
+  if (!dates.length) fail(400, 'Aucune période choisie');
+  const res = [];
+  for (const d of dates) {
+    const dt = dateParam(d); if (!dt) continue;
+    const p = CT.periodOf(c.periodicity, dt), at = new Date(p.start); at.setDate(at.getDate() - (c.offset_days || 0)); at.setHours(c.gen_hour ?? 6, 0, 0, 0);
+    const sendNow = new Date() >= at;
+    try {
+      await CT.generate(c, p, { mail: sendNow, signer: { id: req.user.id, name: req.user.name, png } });
+      res.push({ period: p.key, sent: sendNow });
+    } catch (e) { res.push({ period: p.key, error: e.message }); }
+  }
+  return { ok: true, res };
 });
 app.delete('/api/controls/:id', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
@@ -346,20 +395,30 @@ app.get('/api/runs/:id/file', { preHandler: viewer }, async (req, reply) => { co
 app.get('/api/runs/:id/completed', { preHandler: viewer }, async (req, reply) => { const r = runById(req.params.id); if (!r) fail(404, 'Introuvable'); const p = inArchive(r.completed_file); return sendFile(reply, p, r.completed_name || path.basename(p)); });
 app.post('/api/runs/:id/complete', { preHandler: admin }, async (req) => {
   const r = runById(req.params.id); if (!r) fail(404, 'Introuvable');
-  let rel = r.completed_file, name = r.completed_name, comment = r.comment;
+  let rel = r.completed_file, name = r.completed_name, comment = r.comment, visa = null, upload = null;
   if (req.isMultipart()) {
     for await (const part of req.parts()) {
       if (part.type === 'file') {
         const ext = path.extname(part.filename).toLowerCase();
         if (!['.pdf', '.jpg', '.jpeg', '.png', '.docx', '.xlsx'].includes(ext)) fail(400, 'Formats acceptés : PDF, JPG, PNG, Word, Excel.');
-        const buf = await part.toBuffer(); if (!buf.length) continue;
-        const dir = path.join(ARCHIVE_DIR, String(r.control_id)); fs.mkdirSync(dir, { recursive: true });
-        const f = path.join(dir, `COMPLETE_${r.period}_${Date.now()}${ext}`); fs.writeFileSync(f, buf);
-        rel = path.relative(ARCHIVE_DIR, f); name = `${r.control_name}_${r.period}_complete${ext}`;
+        const buf = await part.toBuffer(); if (buf.length) upload = { ext, buf };
       } else if (part.fieldname === 'comment') comment = str(part.value, 1000);
+      else if (part.fieldname === 'visa' && part.value) visa = sigPng(part.value);
     }
   } else comment = str(req.body?.comment ?? comment, 1000);
+  const dir = path.join(ARCHIVE_DIR, String(r.control_id)); fs.mkdirSync(dir, { recursive: true });
+  if (upload) {
+    let { ext, buf } = upload;
+    if (visa && ['.pdf', '.jpg', '.jpeg', '.png'].includes(ext)) { buf = await CT.stampVisa(buf, ext, visa, `${req.user.name}`); ext = '.pdf'; }
+    const f = path.join(dir, `COMPLETE_${r.period}_${Date.now()}${ext}`); fs.writeFileSync(f, buf);
+    rel = path.relative(ARCHIVE_DIR, f); name = `${r.control_name}_${r.period}_complete${ext}`;
+  } else if (visa && rel && /\.(pdf|jpe?g|png)$/i.test(rel)) {
+    const ext = path.extname(rel).toLowerCase(), buf = await CT.stampVisa(fs.readFileSync(inArchive(rel)), ext, visa, req.user.name);
+    const f = path.join(dir, `COMPLETE_${r.period}_${Date.now()}.pdf`); fs.writeFileSync(f, buf);
+    rel = path.relative(ARCHIVE_DIR, f); name = `${r.control_name}_${r.period}_complete.pdf`;
+  }
   db.prepare('UPDATE control_runs SET completed_at = ?, completed_by = ?, completed_file = ?, completed_name = ?, comment = ? WHERE id = ?').run(new Date().toISOString(), req.user.id, rel, name, comment, r.id);
+  if (visa) db.prepare('UPDATE control_runs SET visa_at = ?, visa_by = ? WHERE id = ?').run(new Date().toISOString(), req.user.id, r.id);
   audit(req.user.id, 'contrôle complété', { control: r.control_name, period: r.period }); return { ok: true };
 });
 app.post('/api/runs/:id/uncomplete', { preHandler: admin }, async (req) => {

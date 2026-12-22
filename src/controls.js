@@ -10,6 +10,10 @@ import { sendMail, wrapHtml, esc, splitEmails, adminRecipients, mailReady } from
 const pad = (n) => String(n).padStart(2, '0');
 const MOIS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
 const JOURS = ['LUNDI', 'MARDI', 'MERCREDI', 'JEUDI', 'VENDREDI', 'SAMEDI', 'DIMANCHE'];
+const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
+if (!cols('controls').includes('sign_required')) db.exec('ALTER TABLE controls ADD COLUMN sign_required INTEGER NOT NULL DEFAULT 0');
+for (const [c, d] of [['signed_at', 'TEXT'], ['signed_by', 'INTEGER'], ['signature', 'TEXT'], ['visa_at', 'TEXT'], ['visa_by', 'INTEGER'], ['reminded_at', 'TEXT']])
+  if (!cols('control_runs').includes(c)) db.exec(`ALTER TABLE control_runs ADD COLUMN ${c} ${d}`);
 export const PERIODICITIES = { weekly: 'Hebdomadaire', monthly: 'Mensuel', quarterly: 'Trimestriel', semester: 'Semestriel', yearly: 'Annuel' };
 const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const fr = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
@@ -55,17 +59,28 @@ export function placeholders(p, now = new Date()) {
   JOURS.forEach((j, i) => { v[j] = fr(addDays(monday, i)); });
   const len = new Date(p.start.getFullYear(), p.start.getMonth() + 1, 0).getDate();
   for (let i = 1; i <= 31; i++) v[`JOUR${i}`] = i <= len ? fr(new Date(p.start.getFullYear(), p.start.getMonth(), i)) : '';
+  let fri = new Date(p.start); while (fri.getDay() !== 5) fri = addDays(fri, 1);
+  v.PREMIER_VENDREDI = fr(fri);
+  v.MOIS_COURT = `${MOIS_ABR[p.start.getMonth()]} ${String(p.start.getFullYear()).slice(2)}`;
+  // variantes courtes jj/mm/aa : {{VENDREDI_C}}, {{PREMIER_VENDREDI_C}}…
+  for (const k of Object.keys(v)) if (DATE_BASE.has(k) && v[k]) v[`${k}_C`] = v[k].slice(0, 6) + v[k].slice(8);
+  v.SIGNE_PAR = ''; v.SIGNE_LE = ''; v.SIGNATURE = '';
   return v;
 }
+const MOIS_ABR = ['JAN', 'FÉV', 'MARS', 'AVR', 'MAI', 'JUIN', 'JUIL', 'AOÛT', 'SEPT', 'OCT', 'NOV', 'DÉC'];
 export const PLACEHOLDER_HELP = [
   ['{{PERIODE}}', 'libellé de la période (ex. « janvier 2027 », « semaine 2 (du 11/01/2027 au 17/01/2027) »)'],
   ['{{DEBUT}} / {{FIN}}', 'premier et dernier jour de la période'],
   ['{{DATE}}', 'date de génération du document'],
   ['{{LUNDI}} … {{DIMANCHE}}', 'dates de la semaine (documents hebdomadaires)'],
   ['{{JOUR1}} … {{JOUR31}}', 'dates des jours du mois (vide au-delà de la fin du mois)'],
-  ['{{MOIS}} {{MOIS_NUM}} {{ANNEE}} {{SEMAINE}} {{TRIMESTRE}}', 'éléments séparés'],
+  ['{{PREMIER_VENDREDI}}', 'premier vendredi de la période (jour des contrôles)'],
+  ['{{…_C}}', 'version courte jj/mm/aa de n\'importe quelle date, ex. {{VENDREDI_C}}'],
+  ['{{MOIS}} {{MOIS_COURT}} {{MOIS_NUM}} {{ANNEE}} {{SEMAINE}} {{TRIMESTRE}}', 'éléments séparés (MOIS_COURT = « DÉC 26 »)'],
+  ['{{SIGNATURE}} {{SIGNE_PAR}} {{SIGNE_LE}}', 'signature manuscrite électronique, nom et date (Word uniquement)'],
 ];
-const DATE_KEYS = new Set(['DATE', 'DEBUT', 'FIN', ...JOURS, ...Array.from({ length: 31 }, (_, i) => `JOUR${i + 1}`)]);
+const DATE_BASE = new Set(['DATE', 'DEBUT', 'FIN', 'PREMIER_VENDREDI', ...JOURS, ...Array.from({ length: 31 }, (_, i) => `JOUR${i + 1}`)]);
+const DATE_KEYS = new Set([...DATE_BASE, ...[...DATE_BASE].map((k) => `${k}_C`)]);
 
 // ------------------------------------------------------------------ remplissage des modèles
 const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -102,12 +117,46 @@ function replaceInBlock(block, tRe, vals) {
   }
   return out + block.slice(last);
 }
-export async function fillDocx(buf, vals) {
+const SIG = '\u00a7SIG\u00a7';
+function sigDrawing(rid, w, hgt) {
+  return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${w}" cy="${hgt}"/><wp:docPr id="${9000 + Math.floor(Math.random() * 900)}" name="Signature"/>`
+    + '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+    + '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="signature.png"/><pic:cNvPicPr/></pic:nvPicPr>'
+    + `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${w}" cy="${hgt}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`
+    + '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
+}
+export async function fillDocx(buf, vals, sig = null) {
   const zip = await JSZip.loadAsync(buf);
+  vals = { ...vals, SIGNATURE: sig ? SIG : '' };
   for (const name of Object.keys(zip.files).filter((n) => /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))) {
     const xml = await zip.file(name).async('string');
     const out = xml.replace(/<w:p[ >][\s\S]*?<\/w:p>/g, (p) => replaceInBlock(p, /(<w:t(?: [^>]*)?>)([^<]*)(<\/w:t>)/g, vals));
     zip.file(name, out);
+  }
+  if (sig) {
+    const name = 'word/document.xml'; let xml = await zip.file(name).async('string');
+    if (xml.includes(SIG)) {
+      const rid = 'rIdHsSig1';
+      zip.file('word/media/hs_signature.png', sig);
+      const relsName = 'word/_rels/document.xml.rels'; let rels = await zip.file(relsName).async('string');
+      if (!rels.includes(rid)) rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hs_signature.png"/></Relationships>`);
+      zip.file(relsName, rels);
+      let ct = await zip.file('[Content_Types].xml').async('string');
+      if (!/Extension="png"/i.test(ct)) ct = ct.replace('<Default ', '<Default Extension="png" ContentType="image/png"/><Default ');
+      zip.file('[Content_Types].xml', ct);
+      for (const [pfx, uri] of [['wp', 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'], ['r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships']])
+        if (!new RegExp(`xmlns:${pfx}=`).test(xml.slice(0, 3000))) xml = xml.replace('<w:document ', `<w:document xmlns:${pfx}="${uri}" `);
+      // 4 cm x 1,5 cm (rapport du tracé conservé à peu près)
+      const W = 1440000, Hh = 540000;
+      xml = xml.replace(/<w:r>((?:(?!<\/w:r>)[\s\S])*?)<\/w:r>/g, (run) => {
+        if (!run.includes(SIG)) return run;
+        const rPr = (run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [''])[0];
+        const txt = (run.match(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/) || ['', ''])[1];
+        const [before, after] = txt.split(SIG);
+        return `${before ? `<w:r>${rPr}<w:t xml:space="preserve">${before}</w:t></w:r>` : ''}${sigDrawing(rid, W, Hh)}${after ? `<w:r>${rPr}<w:t xml:space="preserve">${after}</w:t></w:r>` : ''}`;
+      });
+      zip.file(name, xml);
+    }
   }
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
@@ -148,8 +197,14 @@ export async function fillXlsx(buf, vals) {
   zip.file('xl/workbook.xml', /<calcPr[^>]*\/>/.test(wb) ? wb.replace(/<calcPr([^>]*?)\s*\/>/, (m, a) => `<calcPr${a.replace(/\s*fullCalcOnLoad="[^"]*"/, '')} fullCalcOnLoad="1"/>`) : wb.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>'));
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
-export async function fillPdf(buf, vals, stamp, pos = 'haut-droite') {
+export async function fillPdf(buf, vals, stamp, pos = 'haut-droite', sig = null) {
   const pdf = await PDFDocument.load(buf, { ignoreEncryption: true });
+  if (sig) {
+    const img = await pdf.embedPng(sig), last = pdf.getPages().at(-1), f = await pdf.embedFont(StandardFonts.Helvetica);
+    const { width } = last.getSize(), w = 120, hh = (img.height / img.width) * w;
+    last.drawText(subst('Signé par {{SIGNE_PAR}} le {{SIGNE_LE}}', vals).replace(/[^\x20-\xFF]/g, ''), { x: width - w - 170, y: 30, size: 8, font: f });
+    last.drawImage(img, { x: width - w - 30, y: 18, width: w, height: hh });
+  }
   const font = await pdf.embedFont(StandardFonts.HelveticaBold);
   const text = subst(stamp || 'Période : {{PERIODE}}', vals).replace(/[^\x20-\xFF]/g, '');
   for (const page of pdf.getPages()) {
@@ -180,16 +235,25 @@ export function runFor(c, p) {
   }
   return r;
 }
-export async function generate(c, p, { mail = true, now = new Date(), userId = null } = {}) {
+export async function fillFor(c, p, now = new Date(), signer = null) {
+  const vals = placeholders(p, now), buf = fs.readFileSync(templatePath(c));
+  if (signer) { vals.SIGNE_PAR = signer.name; vals.SIGNE_LE = fr(now); }
+  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
+}
+// signer = { id, name, png } pour un document signé
+export async function generate(c, p, { mail = true, now = new Date(), userId = null, signer = null } = {}) {
   const run = runFor(c, p);
   if (!c.file_type || !fs.existsSync(templatePath(c))) throw new Error('Aucun modèle déposé pour ce contrôle.');
-  const vals = placeholders(p, now), buf = fs.readFileSync(templatePath(c));
-  const out = c.file_type === 'docx' ? await fillDocx(buf, vals) : c.file_type === 'xlsx' ? await fillXlsx(buf, vals) : await fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos);
+  const out = await fillFor(c, p, now, signer);
   const dir = path.join(ARCHIVE_DIR, String(c.id)); fs.mkdirSync(dir, { recursive: true });
   const fname = `${safe(c.name)}_${p.key}.${c.file_type}`, file = path.join(dir, fname);
   fs.writeFileSync(file, out);
   db.prepare('UPDATE control_runs SET generated_at = ?, file = ? WHERE id = ?').run(now.toISOString(), path.relative(ARCHIVE_DIR, file), run.id);
-  audit(userId, 'document généré', { control: c.name, period: p.key });
+  if (signer) {
+    const sf = path.join(dir, `signature_${p.key}_${Date.now()}.png`); fs.writeFileSync(sf, signer.png);
+    db.prepare('UPDATE control_runs SET signed_at = ?, signed_by = ?, signature = ? WHERE id = ?').run(now.toISOString(), signer.id, path.relative(ARCHIVE_DIR, sf), run.id);
+  }
+  audit(userId ?? signer?.id ?? null, signer ? 'document signé' : 'document généré', { control: c.name, period: p.key });
   if (mail) await mailRun(c, p, file);
   return db.prepare('SELECT * FROM control_runs WHERE id = ?').get(run.id);
 }
@@ -219,12 +283,22 @@ export async function controlsTick(now = new Date()) {
     const p = targetPeriod(c, now);
     const genAt = addDays(p.start, -(c.offset_days || 0)); genAt.setHours(c.gen_hour ?? 6, 0, 0, 0);
     if (now < genAt) continue;
-    const r = db.prepare('SELECT generated_at FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
-    if (r?.generated_at) continue;
+    const r = db.prepare('SELECT * FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
     // pas de rattrapage : seules les périodes dont l'heure d'envoi suit la création du contrôle partent automatiquement
-    if (genAt < createdAt(c)) continue;
-    try { await generate(c, p, { mail: mailReady(), now }); }
-    catch (e) { audit(null, 'génération automatique en échec', { control: c.name, period: p.key, error: e.message }); }
+    if (genAt < createdAt(c) && !r?.signed_at) continue;
+    try {
+      if (c.sign_required) {
+        if (r?.signed_at) { if (!r.mailed_at && !r.mail_error && mailReady()) await mailRun(c, p, path.join(ARCHIVE_DIR, r.file)); continue; }
+        if (r?.reminded_at) continue;
+        if (!r?.generated_at) await generate(c, p, { mail: false, now });
+        db.prepare('UPDATE control_runs SET reminded_at = ? WHERE control_id = ? AND period = ?').run(now.toISOString(), c.id, p.key);
+        if (mailReady() && adminRecipients().length) await sendMail({ kind: 'a-signer', ref: `${c.id}:${p.key}`, subject: `À signer : ${c.name} — ${p.label}`,
+          html: wrapHtml('Document à signer', `<p>Le document <b>${esc(c.name)}</b> (${esc(p.label)}) attend ta signature dans le registre H&amp;S avant d'être envoyé pour impression.</p>`) });
+        continue;
+      }
+      if (r?.generated_at) continue;
+      await generate(c, p, { mail: mailReady(), now });
+    } catch (e) { audit(null, 'génération automatique en échec', { control: c.name, period: p.key, error: e.message }); }
   }
 }
 
@@ -233,13 +307,42 @@ export function controlsState(now = new Date()) {
   const today = iso(now);
   return db.prepare('SELECT * FROM controls ORDER BY active DESC, sort, category, name').all().map((c) => {
     const cur = periodOf(c.periodicity, now), tgt = targetPeriod(c, now);
-    const runs = db.prepare('SELECT r.*, u.initials completed_initials FROM control_runs r LEFT JOIN users u ON u.id = r.completed_by WHERE control_id = ? ORDER BY start_day DESC LIMIT 24').all(c.id);
+    const runs = db.prepare('SELECT r.*, u.initials completed_initials, s.initials signed_initials, v.initials visa_initials FROM control_runs r LEFT JOIN users u ON u.id = r.completed_by LEFT JOIN users s ON s.id = r.signed_by LEFT JOIN users v ON v.id = r.visa_by WHERE r.control_id = ? ORDER BY start_day DESC LIMIT 24').all(c.id);
     const current = runs.find((r) => r.period === cur.key) || null;
     const overdue = runs.filter((r) => r.end_day < today && !r.completed_at && r.generated_at).map((r) => r.period);
     const prepAt = (p) => { const a = addDays(p.start, -(c.offset_days || 0)); a.setHours(c.gen_hour ?? 6, 0, 0, 0); return a; };
     const tgtDone = runs.find((r) => r.period === tgt.key)?.generated_at;
     const np = tgtDone || prepAt(tgt) < createdAt(c) ? nextPeriod(tgt, c.periodicity) : tgt;
+    const N = { weekly: 6, monthly: 3, quarterly: 2 }[c.periodicity] || 1;
+    const upcoming = []; let q = tgt;
+    for (let i = 0; i < N; i++) {
+      const r = db.prepare('SELECT id, generated_at, signed_at, mailed_at FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, q.key);
+      upcoming.push({ key: q.key, label: q.label, start: iso(q.start), send_at: prepAt(q).toISOString(), run: r || null });
+      q = nextPeriod(q, c.periodicity);
+    }
+    const to_sign = c.sign_required ? runs.filter((r) => r.generated_at && !r.signed_at && r.end_day >= today).map((r) => r.period) : [];
     return { ...c, has_template: !!c.file_type && fs.existsSync(templatePath(c)), current_period: { key: cur.key, label: cur.label, end: iso(cur.end) },
-      current, overdue, next_generation: { key: np.key, label: np.label, at: prepAt(np).toISOString() }, runs };
+      current, overdue, next_generation: { key: np.key, label: np.label, at: prepAt(np).toISOString() }, runs, upcoming, to_sign };
   });
+}
+
+// Visa sur le document complété : signature + « Vérifié par … le … » en bas de la dernière page (PDF ou photo).
+export async function stampVisa(buf, ext, png, who, when = new Date()) {
+  let pdf;
+  if (ext === '.pdf') pdf = await PDFDocument.load(buf, { ignoreEncryption: true });
+  else {
+    pdf = await PDFDocument.create();
+    const img = ext === '.png' ? await pdf.embedPng(buf) : await pdf.embedJpg(buf);
+    const land = img.width > img.height, W = land ? 841.89 : 595.28, H = land ? 595.28 : 841.89;
+    const page = pdf.addPage([W, H]), k = Math.min((W - 40) / img.width, (H - 90) / img.height);
+    page.drawImage(img, { x: (W - img.width * k) / 2, y: H - 20 - img.height * k, width: img.width * k, height: img.height * k });
+  }
+  const sig = await pdf.embedPng(png), f = await pdf.embedFont(StandardFonts.HelveticaBold), page = pdf.getPages().at(-1);
+  const { width } = page.getSize(), w = 110, h = (sig.height / sig.width) * w;
+  const label = `Vérifié par ${who} le ${when.toLocaleString('fr-FR', { timeZone: 'Europe/Paris', dateStyle: 'short', timeStyle: 'short' })}`.replace(/[^\x20-\xFF]/g, '');
+  const tw = f.widthOfTextAtSize(label, 8);
+  page.drawRectangle({ x: width - Math.max(tw, w) - 34, y: 8, width: Math.max(tw, w) + 16, height: h + 22, color: rgb(1, 1, 1), opacity: 0.92, borderColor: rgb(0.18, 0.42, 0.31), borderWidth: 0.8 });
+  page.drawImage(sig, { x: width - w - 30, y: 22, width: w, height: h });
+  page.drawText(label, { x: width - tw - 26, y: 13, size: 8, font: f, color: rgb(0.18, 0.42, 0.31) });
+  return Buffer.from(await pdf.save());
 }
