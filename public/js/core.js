@@ -83,7 +83,18 @@ export function sigPad() {
   setTimeout(fit, 30);
   const clear = () => { ctx.clearRect(0, 0, cv.width, cv.height); empty = true; };
   const el = h('div', { class: 'sigwrap' }, cv, h('div', { class: 'row', style: { marginTop: '4px' } }, h('span', { class: 'muted small' }, 'Signe dans le cadre (doigt, stylet ou souris)'), h('span', { class: 'spacer' }), h('button', { class: 'btn small ghost', onclick: (e) => { e.preventDefault(); clear(); } }, 'Effacer')));
-  return { el, clear, isEmpty: () => empty, toDataURL: () => cv.toDataURL('image/png') };
+  // Image recadrée sur le tracé (sinon la signature ressort minuscule dans le document)
+  const cropped = () => {
+    const { width: W, height: H } = cv, d = ctx.getImageData(0, 0, W, H).data;
+    let x0 = W, y0 = H, x1 = -1, y1 = -1;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (d[(y * W + x) * 4 + 3] > 8) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (x1 < 0) return cv.toDataURL('image/png');
+    const m = Math.round(4 * (window.devicePixelRatio || 1)); x0 = Math.max(0, x0 - m); y0 = Math.max(0, y0 - m); x1 = Math.min(W - 1, x1 + m); y1 = Math.min(H - 1, y1 + m);
+    const out = document.createElement('canvas'); out.width = x1 - x0 + 1; out.height = y1 - y0 + 1;
+    out.getContext('2d').drawImage(cv, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+    return out.toDataURL('image/png');
+  };
+  return { el, clear, isEmpty: () => empty, toDataURL: cropped };
 }
 // Fenêtre de signature : retourne l'image PNG (data URL) ou null.
 export async function askSignature(title, intro) {

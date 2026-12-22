@@ -172,7 +172,12 @@ function sigDrawing(rid, w, hgt) {
     + `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${w}" cy="${Math.round(hgt)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`
     + '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
 }
+// Taille réelle du PNG (largeur, hauteur) pour garder les proportions du tracé
+let sigRatio = 8 / 3;
+const pngRatio = (png) => { try { const w = png.readUInt32BE(16), h = png.readUInt32BE(20); return w && h ? w / h : 8 / 3; } catch { return 8 / 3; } };
 function sigRuns(xml, rid, W, Hh) {
+  // ajuste dans le cadre W x Hh sans déformer
+  if (W / Hh > sigRatio) W = Math.round(Hh * sigRatio); else Hh = W / sigRatio;
   return xml.replace(/<w:r(?: [^>]*)?>((?:(?!<\/w:r>)[\s\S])*?)<\/w:r>/g, (run) => {
     if (!run.includes(SIG)) return run;
     const rPr = (run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [''])[0];
@@ -200,7 +205,7 @@ export async function fillDocx(buf, vals, sig = null, form = null) {
     return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, '') : fieldVal(k, n++).v) : off && k === 'SIGNATURE' ? '' : valueOf(k, vals))));
   });
   if (sig && xml.includes(SIG)) {
-    const rid = 'rIdHsSig1';
+    const rid = 'rIdHsSig1'; sigRatio = pngRatio(sig);
     zip.file('word/media/hs_signature.png', sig);
     const relsName = 'word/_rels/document.xml.rels'; let rels = await zip.file(relsName).async('string');
     if (!rels.includes(rid)) rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hs_signature.png"/></Relationships>`);
@@ -217,8 +222,7 @@ export async function fillDocx(buf, vals, sig = null, form = null) {
       return tr.replace(/<w:tc[ >][\s\S]*?<\/w:tc>/g, (tc) => {
         if (!tc.includes(SIG)) return tc;
         const cellW = Number((tc.match(/<w:tcW [^>]*w:w="(\d+)"[^>]*w:type="dxa"/) || [])[1] || 1700);
-        let hh = Math.min(540000, Math.max(200000, rowH * 635 * 0.82)), w = hh * 8 / 3;
-        if (w > cellW * 635 * 0.85) { w = cellW * 635 * 0.85; hh = w * 3 / 8; }
+        const hh = Math.min(540000, Math.max(200000, rowH * 635 * 0.85)), w = cellW * 635 * 0.85;
         return sigRuns(tc, rid, Math.round(w), hh);
       });
     });
