@@ -307,6 +307,8 @@ app.post('/api/controls/:id/template', { preHandler: admin }, async (req) => {
     let txt = ''; for (const n of Object.keys(zip.files).filter((x) => /\.xml$/.test(x))) txt += (await zip.file(n).async('string')).replace(/<[^>]+>/g, '');
     found = [...new Set([...txt.matchAll(/\{\{\s*([A-Z_0-9]+)\s*\}\}/g)].map((m) => m[1]))];
   }
+  const nf = await CT.refreshFormCount(db.prepare('SELECT * FROM controls WHERE id = ?').get(c.id));
+  if (nf) found.push(`${nf} champ(s) à remplir`);
   audit(req.user.id, 'modèle déposé', { control: c.name, file: f.filename });
   return { ok: true, file_type: ext, placeholders: found };
 });
@@ -330,6 +332,7 @@ app.post('/api/controls/import-pack', { preHandler: admin }, async (req) => {
         for (const e of ['docx', 'xlsx', 'pdf']) { try { fs.unlinkSync(path.join(TEMPLATE_DIR, `${id}.${e}`)); } catch { /* absent */ } }
         fs.writeFileSync(path.join(TEMPLATE_DIR, `${id}.${ext}`), await file.async('nodebuffer'));
         db.prepare('UPDATE controls SET file_type = ?, file_name = ? WHERE id = ?').run(ext, path.basename(m.file), id);
+        await CT.refreshFormCount(db.prepare('SELECT * FROM controls WHERE id = ?').get(id));
       }
     }
     out.push({ name: v.name, updated: !!ex });
@@ -368,17 +371,41 @@ app.post('/api/controls/:id/sign', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
   const png = sigPng(req.body?.signature), dates = (Array.isArray(req.body?.dates) ? req.body.dates : []).slice(0, 12);
   if (!dates.length) fail(400, 'Aucune période choisie');
+  const form = formValues(req.body?.values);
   const res = [];
   for (const d of dates) {
     const dt = dateParam(d); if (!dt) continue;
     const p = CT.periodOf(c.periodicity, dt), at = new Date(p.start); at.setDate(at.getDate() - (c.offset_days || 0)); at.setHours(c.gen_hour ?? 6, 0, 0, 0);
     const sendNow = new Date() >= at;
     try {
-      await CT.generate(c, p, { mail: sendNow, signer: { id: req.user.id, name: req.user.name, png } });
+      await CT.generate(c, p, { mail: sendNow, signer: { id: req.user.id, name: req.user.name, png }, ...(form ? { form } : {}) });
       res.push({ period: p.key, sent: sendNow });
     } catch (e) { res.push({ period: p.key, error: e.message }); }
   }
   return { ok: true, res };
+});
+// Champs à remplir {{?…}} : valeurs envoyées par l'app → { index: texte }
+function formValues(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (/^\d{1,4}$/.test(k) && x !== null && x !== undefined) out[k] = String(x).slice(0, 200);
+  return out;
+}
+app.get('/api/controls/:id/form', { preHandler: admin }, async (req) => {
+  const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
+  const p = dateParam(req.query.date) ? CT.periodOf(c.periodicity, dateParam(req.query.date)) : CT.targetPeriod(c);
+  const run = db.prepare('SELECT form_values, signed_at FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
+  return { period: { key: p.key, label: p.label }, fields: CT.fieldDefaults(await CT.formSpec(c), p), values: run?.form_values ? JSON.parse(run.form_values) : null, signed_at: run?.signed_at || null };
+});
+// Enregistrement des champs sans signer (brouillon) : le document non signé est régénéré, rien n'est envoyé.
+app.post('/api/controls/:id/draft', { preHandler: admin }, async (req) => {
+  const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
+  const dt = dateParam(req.body?.date); if (!dt) fail(400, 'Période manquante');
+  const p = CT.periodOf(c.periodicity, dt);
+  const run = db.prepare('SELECT signed_at FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
+  if (run?.signed_at) fail(400, 'Document déjà signé : pour le corriger, signe-le à nouveau.');
+  await CT.generate(c, p, { mail: false, userId: req.user.id, form: formValues(req.body?.values) || {} });
+  return { ok: true };
 });
 app.delete('/api/controls/:id', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');

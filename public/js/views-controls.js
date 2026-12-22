@@ -81,18 +81,67 @@ async function completeRun(r) {
     } }]);
 }
 
+// Remplissage des champs {{?…}} du modèle + signature. sel = [{ key, label, start }]
+async function openFill(c, sel) {
+  const spec = await api(`/api/controls/${c.id}/form?date=${sel[0].start}`);
+  const one = sel.length === 1, fields = spec.fields, inputs = {};
+  const val = (f) => (one && spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : f.def);
+  const ctl = (f, v, onchange) => {
+    if (f.options.length) {
+      const opts = f.options.includes(v) || !v ? f.options : [v, ...f.options];
+      return h('select', { onchange }, opts.map((o) => h('option', { value: o, selected: o === v }, o || '—')));
+    }
+    return h('input', { value: v, placeholder: /^date\b/i.test(f.label) ? 'jj/mm/aa' : f.def ? '' : 'à saisir', onchange, oninput: onchange });
+  };
+  for (const f of fields) inputs[f.i] = ctl(f, val(f));
+  const cols = [...new Set(fields.filter((f) => f.table).map((f) => f.label))];
+  const rows = []; for (const f of fields.filter((x) => x.table)) { let r = rows.at(-1); if (!r || r.row !== f.row || r.byLabel[f.label]) rows.push(r = { row: f.row, byLabel: {} }); r.byLabel[f.label] = f; }
+  const loose = fields.filter((f) => !f.table);
+  // « Toutes les lignes » : applique une valeur à toute la colonne
+  const allCtl = (label) => { const f = fields.find((x) => x.table && x.label === label); const el = ctl({ ...f, options: f.options.length ? ['', ...f.options] : [] }, '', () => {
+    if (el.value === '' && f.options.length) return;
+    rows.forEach((r) => { const g = r.byLabel[label]; if (g) inputs[g.i].value = el.value; }); }); el.classList.add('all'); if (!f.options.length) el.placeholder = 'toutes les lignes'; return el; };
+  const grid = !rows.length ? null : isPhone()
+    ? h('div', { class: 'fcards' }, h('div', { class: 'fcard all' }, h('b', {}, 'Toutes les lignes'), cols.map((l) => h('label', { class: 'fl' }, h('span', {}, l), allCtl(l)))),
+      rows.map((r, k) => h('div', { class: 'fcard' }, h('b', {}, r.row || `Ligne ${k + 1}`), cols.map((l) => (r.byLabel[l] ? h('label', { class: 'fl' }, h('span', {}, l), inputs[r.byLabel[l].i]) : null)))))
+    : h('div', { class: 'table-wrap ftable' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, ''), cols.map((l) => h('th', {}, l))),
+      h('tr', { class: 'allrow' }, h('th', {}, 'Toutes les lignes'), cols.map((l) => h('th', {}, allCtl(l))))),
+      h('tbody', {}, rows.map((r, k) => h('tr', {}, h('td', {}, h('b', {}, r.row || `Ligne ${k + 1}`)), cols.map((l) => h('td', {}, r.byLabel[l] ? inputs[r.byLabel[l].i] : '')))))));
+  const pad = sigPad(); let warned = false;
+  const values = () => Object.fromEntries(fields.map((f) => [f.i, inputs[f.i].value]));
+  const empties = () => { let n = 0; for (const r of rows) { const fs = Object.values(r.byLabel); if (fs.some((f) => /^date\b/i.test(f.label) && !inputs[f.i].value.trim())) continue; n += fs.filter((f) => !inputs[f.i].value.trim()).length; } return n + loose.filter((f) => !inputs[f.i].value.trim()).length; };
+  const body = h('div', {},
+    h('p', { class: 'muted', style: { marginTop: 0 } }, one ? `${spec.period.label}${spec.signed_at ? ' — déjà signé : une nouvelle signature remplace le document.' : ''}` : `${sel.length} périodes (${sel.map((u) => u.key).join(', ')}) : les mêmes valeurs seront utilisées pour chacune.`),
+    loose.length ? h('div', { class: 'grid g2' }, loose.map((f) => field(f.label, inputs[f.i]))) : null,
+    grid,
+    h('p', { class: 'muted small' }, 'Une ligne dont la date est vide reste vierge sur la feuille (pas de signature).'),
+    h('div', { class: 'section' }, 'Signature'), pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`));
+  const sign = async () => {
+    if (pad.isEmpty()) { toast('Signe dans le cadre', 'bad'); return false; }
+    const n = empties(); if (n && !warned) { warned = true; toast(`${n} champ(s) vide(s) — clique encore sur Signer pour signer quand même`, 'bad'); return false; }
+    const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: pad.toDataURL(), values: values() } });
+    const err = r.res.filter((x) => x.error); toast(err.length ? err[0].error : `${r.res.length} document(s) signé(s)${r.res.some((x) => x.sent) ? ', envoi en cours' : ''}`, err.length ? 'bad' : 'good');
+    emit('refresh'); return true;
+  };
+  const actions = [{ label: 'Annuler' }];
+  if (one && !spec.signed_at) actions.push({ label: 'Enregistrer sans signer', onclick: async () => { await api(`/api/controls/${c.id}/draft`, { method: 'POST', body: { date: sel[0].start, values: values() } }); toast('Valeurs enregistrées', 'good'); emit('refresh'); return true; } });
+  actions.push({ label: '✍ Signer', class: 'primary', onclick: sign });
+  return modal(`${c.name}`, body, actions, { wide: true, focus: false });
+}
 function upcomingCard(c) {
   const boxes = [];
   const rows = c.upcoming.map((u) => {
     const done = u.run?.signed_at, cb = h('input', { type: 'checkbox', checked: !done && c.sign_required });
     boxes.push([cb, u]);
     return h('div', { class: 'up' }, cb, h('div', {}, h('b', {}, u.label), h('div', { class: 'muted small' }, `envoi prévu le ${fmtDateTime(u.send_at)}`)),
-      done ? h('span', { class: 'chip green' }, `✍ signé${u.run.mailed_at ? ' · envoyé' : ''}`) : u.run?.generated_at ? h('span', { class: `chip ${c.sign_required ? 'amber' : 'green'}` }, c.sign_required ? 'à signer' : 'généré') : h('span', { class: 'chip gray' }, 'à venir'));
+      done ? h('span', { class: 'chip green' }, `✍ signé${u.run.mailed_at ? ' · envoyé' : ''}`) : u.run?.generated_at ? h('span', { class: `chip ${c.sign_required ? 'amber' : 'green'}` }, c.sign_required ? 'à signer' : 'généré') : h('span', { class: 'chip gray' }, 'à venir'),
+      c.form_fields ? h('button', { class: 'btn small', onclick: () => openFill(c, [u]) }, done ? '✎ Corriger' : '✎ Remplir') : null);
   });
   return h('div', { class: 'card', style: { marginTop: '14px' } }, h('div', { class: 'row' }, h('h3', { style: { margin: 0 } }, 'Prochaines périodes'), h('span', { class: 'spacer' }),
     h('button', { class: 'btn primary', onclick: async () => {
       const sel = boxes.filter(([b]) => b.checked).map(([, u]) => u);
       if (!sel.length) { toast('Coche au moins une période', 'bad'); return; }
+      if (c.form_fields) { await openFill(c, sel); return; }
       const png = await askSignature(`Signer ${sel.length} document(s)`, `${c.name} : ${sel.map((u) => u.key).join(', ')}. Les documents signés partiront automatiquement à l'heure prévue (tout de suite si elle est passée).`);
       if (!png) return;
       const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: png } }).catch((e) => toast(e.message, 'bad'));
@@ -127,6 +176,7 @@ export async function viewControl(id) {
         : h('span', { class: `chip ${late ? 'red' : 'amber'}` }, late ? 'non complété' : 'à compléter')),
       h('td', { style: { whiteSpace: 'normal', maxWidth: '260px' }, class: 'small' }, r.comment || ''),
       h('td', {}, isAdmin() ? h('div', { class: 'row' },
+        c.form_fields && !r.completed_at && r.end_day >= today ? h('button', { class: 'btn small', onclick: () => openFill(c, [{ key: r.period, label: r.period, start: r.start_day }]) }, r.signed_at ? '✎ Corriger' : '✎ Remplir') : null,
         !r.completed_at && r.generated_at ? h('button', { class: 'btn small primary', onclick: () => completeRun(r) }, '✓ Fait') : null,
         r.completed_at ? h('button', { class: 'btn small', onclick: () => completeRun(r) }, 'Modifier') : null,
         r.completed_at ? h('button', { class: 'btn small ghost', onclick: async () => { await api(`/api/runs/${r.id}/uncomplete`, { method: 'POST', body: {} }); emit('refresh'); } }, 'Rouvrir') : null,

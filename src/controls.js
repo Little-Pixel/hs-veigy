@@ -12,8 +12,10 @@ const MOIS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 
 const JOURS = ['LUNDI', 'MARDI', 'MERCREDI', 'JEUDI', 'VENDREDI', 'SAMEDI', 'DIMANCHE'];
 const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
 if (!cols('controls').includes('sign_required')) db.exec('ALTER TABLE controls ADD COLUMN sign_required INTEGER NOT NULL DEFAULT 0');
-for (const [c, d] of [['signed_at', 'TEXT'], ['signed_by', 'INTEGER'], ['signature', 'TEXT'], ['visa_at', 'TEXT'], ['visa_by', 'INTEGER'], ['reminded_at', 'TEXT']])
+if (!cols('controls').includes('form_fields')) db.exec('ALTER TABLE controls ADD COLUMN form_fields INTEGER NOT NULL DEFAULT 0');
+for (const [c, d] of [['signed_at', 'TEXT'], ['signed_by', 'INTEGER'], ['signature', 'TEXT'], ['visa_at', 'TEXT'], ['visa_by', 'INTEGER'], ['reminded_at', 'TEXT'], ['form_values', 'TEXT']])
   if (!cols('control_runs').includes(c)) db.exec(`ALTER TABLE control_runs ADD COLUMN ${c} ${d}`);
+export const fieldDefaults = (fields, p) => { const v = placeholders(p); return fields.map((f) => ({ ...f, def: resolveDef(f.def, v) })); };
 export const PERIODICITIES = { weekly: 'Hebdomadaire', monthly: 'Mensuel', quarterly: 'Trimestriel', semester: 'Semestriel', yearly: 'Annuel' };
 const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const fr = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
@@ -77,7 +79,8 @@ export const PLACEHOLDER_HELP = [
   ['{{PREMIER_VENDREDI}}', 'premier vendredi de la période (jour des contrôles)'],
   ['{{…_C}}', 'version courte jj/mm/aa de n\'importe quelle date, ex. {{VENDREDI_C}}'],
   ['{{MOIS}} {{MOIS_COURT}} {{MOIS_NUM}} {{ANNEE}} {{SEMAINE}} {{TRIMESTRE}}', 'éléments séparés (MOIS_COURT = « DÉC 26 »)'],
-  ['{{SIGNATURE}} {{SIGNE_PAR}} {{SIGNE_LE}}', 'signature manuscrite électronique, nom et date (Word uniquement)'],
+  ['{{SIGNATURE}} {{SIGNE_PAR}} {{SIGNE_LE}}', 'signature manuscrite électronique, nom et date (Word uniquement). Dans un tableau, la signature est réduite à la hauteur de la ligne'],
+  ['{{?Libellé=défaut}}', 'champ rempli dans l\'app au moment de signer (Word). Choix : {{?État=Oui|Non}} (le 1er est le défaut). Défaut tiré de la période : {{?Date=@VENDREDI_C}}. Une ligne de tableau dont le champ « Date » est vide reste vierge (pas de signature)'],
 ];
 const DATE_BASE = new Set(['DATE', 'DEBUT', 'FIN', 'PREMIER_VENDREDI', ...JOURS, ...Array.from({ length: 31 }, (_, i) => `JOUR${i + 1}`)]);
 const DATE_KEYS = new Set([...DATE_BASE, ...[...DATE_BASE].map((k) => `${k}_C`)]);
@@ -85,11 +88,23 @@ const DATE_KEYS = new Set([...DATE_BASE, ...[...DATE_BASE].map((k) => `${k}_C`)]
 // ------------------------------------------------------------------ remplissage des modèles
 const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const xmlUnesc = (s) => String(s).replace(/&#x([0-9a-f]+);/gi, (m, x) => String.fromCodePoint(parseInt(x, 16))).replace(/&#(\d+);/g, (m, d) => String.fromCodePoint(Number(d))).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
-const PH = /\{\{\s*([A-Z_0-9]+)\s*\}\}/g;
-const subst = (text, vals) => text.replace(PH, (m, k) => (k in vals ? vals[k] : m));
+const PH = /\{\{\s*([A-Z_0-9]+|\?[^{}]*?)\s*\}\}/g;
+// Champ à remplir : {{?Libellé=défaut}} ou {{?Libellé=Oui|Non}} ; défaut « @CLE » = valeur de la balise CLE pour la période
+export function parseField(inner) {
+  const m = inner.match(/^\?\s*([^=]*?)\s*=\s*([\s\S]*)$/) || ['', inner.replace(/^\?\s*/, ''), ''];
+  const rest = m[2].trim(), options = rest.includes('|') ? rest.split('|').map((x) => x.trim()) : [];
+  return { label: m[1].trim() || 'Champ', options, def: options.length ? options[0] : rest };
+}
+const resolveDef = (def, vals) => (def.startsWith('@') && vals[def.slice(1)] !== undefined ? vals[def.slice(1)] : def);
+const valueOf = (k, vals) => (k.startsWith('?') ? resolveDef(parseField(k).def, vals) : k in vals ? vals[k] : undefined);
+const subst = (text, vals) => text.replace(PH, (m, k) => valueOf(k, vals) ?? m);
+const joinedText = (blk) => [...blk.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((x) => xmlUnesc(x[1])).join('');
+const isDateField = (label) => /^date\b/i.test(label);
 
 // Remplace les balises dans un bloc XML dont le texte est réparti dans plusieurs nœuds (Word découpe souvent « {{DATE}} »).
+// resolve(clé) → texte, ou undefined pour laisser la balise telle quelle. Les balises sont résolues dans l'ordre du texte.
 function replaceInBlock(block, tRe, vals) {
+  const resolve = typeof vals === 'function' ? vals : (k) => valueOf(k, vals);
   const nodes = []; let m; tRe.lastIndex = 0;
   while ((m = tRe.exec(block))) nodes.push({ idx: m.index, full: m[0], open: m[1], text: xmlUnesc(m[2]), close: m[3] });
   if (!nodes.length) return block;
@@ -97,14 +112,14 @@ function replaceInBlock(block, tRe, vals) {
   if (!/\{\{/.test(joined)) return block;
   const offs = []; let o = 0; for (const n of nodes) { offs.push(o); o += n.text.length; }
   const at = (pos) => { let i = nodes.length - 1; while (i > 0 && offs[i] > pos) i--; return i; };
-  const matches = [...joined.matchAll(PH)].filter((x) => x[1] in vals).reverse();
+  const matches = [...joined.matchAll(PH)].map((x) => ({ x, v: resolve(x[1]) })).filter((y) => y.v !== undefined).reverse();
   if (!matches.length) return block;
-  for (const mm of matches) {
+  for (const { x: mm, v } of matches) {
     const s = mm.index, e = s + mm[0].length, i = at(s), j = at(e - 1);
     const si = s - offs[i], ej = e - offs[j];
-    if (i === j) nodes[i].text = nodes[i].text.slice(0, si) + vals[mm[1]] + nodes[i].text.slice(ej);
+    if (i === j) nodes[i].text = nodes[i].text.slice(0, si) + v + nodes[i].text.slice(ej);
     else {
-      nodes[i].text = nodes[i].text.slice(0, si) + vals[mm[1]];
+      nodes[i].text = nodes[i].text.slice(0, si) + v;
       for (let k = i + 1; k < j; k++) nodes[k].text = '';
       nodes[j].text = nodes[j].text.slice(ej);
     }
@@ -117,47 +132,99 @@ function replaceInBlock(block, tRe, vals) {
   }
   return out + block.slice(last);
 }
+// Parcours du corps Word : lignes de tableau et paragraphes hors tableau, dans l'ordre du document.
+const BLOCKS = /<w:tr[ >][\s\S]*?<\/w:tr>|<w:p[ >][\s\S]*?<\/w:p>/g;
+const PARAS = /<w:p[ >][\s\S]*?<\/w:p>/g;
+// Champs {{?…}} d'un document Word : [{ i, label, options, def, row }]
+export function scanFields(xml) {
+  const out = [];
+  for (const [blk] of xml.matchAll(BLOCKS)) {
+    const isRow = blk.startsWith('<w:tr');
+    let row = '';
+    if (isRow) row = [...blk.matchAll(/<w:tc[ >][\s\S]*?<\/w:tc>/g)].map(([tc]) => joinedText(tc).replace(PH, '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · ');
+    for (const [p] of isRow ? blk.matchAll(PARAS) : [[blk]])
+      for (const mm of joinedText(p).matchAll(PH)) if (mm[1].startsWith('?')) out.push({ i: out.length, ...parseField(mm[1]), row, table: isRow });
+  }
+  return out;
+}
+const specCache = new Map();
+// Nombre de champs à remplir du modèle (mis à jour au dépôt du modèle et au démarrage)
+export async function refreshFormCount(c) {
+  const n = (await formSpec(c).catch(() => [])).length;
+  db.prepare('UPDATE controls SET form_fields = ? WHERE id = ?').run(n, c.id); return n;
+}
+setTimeout(() => { for (const c of db.prepare('SELECT * FROM controls').all()) refreshFormCount(c); }, 500);
+export async function formSpec(c) {
+  if (c.file_type !== 'docx' || !fs.existsSync(templatePath(c))) return [];
+  const f = templatePath(c), st = fs.statSync(f), k = `${f}:${st.mtimeMs}`;
+  if (!specCache.has(k)) {
+    const zip = await JSZip.loadAsync(fs.readFileSync(f));
+    specCache.set(k, scanFields(await zip.file('word/document.xml').async('string')));
+  }
+  return specCache.get(k);
+}
 const SIG = '\u00a7SIG\u00a7';
+let sigId = 0;
 function sigDrawing(rid, w, hgt) {
-  return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${w}" cy="${hgt}"/><wp:docPr id="${9000 + Math.floor(Math.random() * 900)}" name="Signature"/>`
+  return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${w}" cy="${Math.round(hgt)}"/><wp:docPr id="${9000 + (sigId++ % 900)}" name="Signature"/>`
     + '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
     + '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="signature.png"/><pic:cNvPicPr/></pic:nvPicPr>'
-    + `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${w}" cy="${hgt}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`
+    + `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${w}" cy="${Math.round(hgt)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`
     + '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
 }
-export async function fillDocx(buf, vals, sig = null) {
+function sigRuns(xml, rid, W, Hh) {
+  return xml.replace(/<w:r(?: [^>]*)?>((?:(?!<\/w:r>)[\s\S])*?)<\/w:r>/g, (run) => {
+    if (!run.includes(SIG)) return run;
+    const rPr = (run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [''])[0];
+    const txt = (run.match(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/) || ['', ''])[1];
+    const parts = txt.split(SIG);
+    return parts.map((t, k) => `${t ? `<w:r>${rPr}<w:t xml:space="preserve">${t}</w:t></w:r>` : ''}${k < parts.length - 1 ? sigDrawing(rid, W, Hh) : ''}`).join('');
+  });
+}
+// form = { index: valeur } pour les champs {{?…}} (absents → valeur par défaut)
+export async function fillDocx(buf, vals, sig = null, form = null) {
   const zip = await JSZip.loadAsync(buf);
   vals = { ...vals, SIGNATURE: sig ? SIG : '' };
-  for (const name of Object.keys(zip.files).filter((n) => /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))) {
+  for (const name of Object.keys(zip.files).filter((n) => /^word\/(header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))) {
     const xml = await zip.file(name).async('string');
-    const out = xml.replace(/<w:p[ >][\s\S]*?<\/w:p>/g, (p) => replaceInBlock(p, /(<w:t(?: [^>]*)?>)([^<]*)(<\/w:t>)/g, vals));
-    zip.file(name, out);
+    // en-têtes / pieds : toute la partie d'un bloc (les zones de texte imbriquent des paragraphes)
+    zip.file(name, replaceInBlock(xml, /(<w:t(?: [^>]*)?>)([^<]*)(<\/w:t>)/g, vals));
   }
-  if (sig) {
-    const name = 'word/document.xml'; let xml = await zip.file(name).async('string');
-    if (xml.includes(SIG)) {
-      const rid = 'rIdHsSig1';
-      zip.file('word/media/hs_signature.png', sig);
-      const relsName = 'word/_rels/document.xml.rels'; let rels = await zip.file(relsName).async('string');
-      if (!rels.includes(rid)) rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hs_signature.png"/></Relationships>`);
-      zip.file(relsName, rels);
-      let ct = await zip.file('[Content_Types].xml').async('string');
-      if (!/Extension="png"/i.test(ct)) ct = ct.replace('<Default ', '<Default Extension="png" ContentType="image/png"/><Default ');
-      zip.file('[Content_Types].xml', ct);
-      for (const [pfx, uri] of [['wp', 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'], ['r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships']])
-        if (!new RegExp(`xmlns:${pfx}=`).test(xml.slice(0, 3000))) xml = xml.replace('<w:document ', `<w:document xmlns:${pfx}="${uri}" `);
-      // 4 cm x 1,5 cm (rapport du tracé conservé à peu près)
-      const W = 1440000, Hh = 540000;
-      xml = xml.replace(/<w:r>((?:(?!<\/w:r>)[\s\S])*?)<\/w:r>/g, (run) => {
-        if (!run.includes(SIG)) return run;
-        const rPr = (run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [''])[0];
-        const txt = (run.match(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/) || ['', ''])[1];
-        const [before, after] = txt.split(SIG);
-        return `${before ? `<w:r>${rPr}<w:t xml:space="preserve">${before}</w:t></w:r>` : ''}${sigDrawing(rid, W, Hh)}${after ? `<w:r>${rPr}<w:t xml:space="preserve">${after}</w:t></w:r>` : ''}`;
+  // Corps : les champs sont numérotés dans l'ordre ; une ligne dont le champ « Date » est vide reste vierge.
+  let n = 0; const tRe = /(<w:t(?: [^>]*)?>)([^<]*)(<\/w:t>)/g;
+  const fieldVal = (k, i) => { const f = parseField(k), v = form && form[i] !== undefined && form[i] !== null ? String(form[i]) : resolveDef(f.def, vals); return { f, v }; };
+  let xml = (await zip.file('word/document.xml').async('string')).replace(BLOCKS, (blk) => {
+    if (!blk.startsWith('<w:tr')) return replaceInBlock(blk, tRe, (k) => (k.startsWith('?') ? fieldVal(k, n++).v : valueOf(k, vals)));
+    const keys = [...blk.matchAll(PARAS)].flatMap(([p]) => [...joinedText(p).matchAll(PH)].map((x) => x[1]).filter((k) => k.startsWith('?')));
+    const off = keys.some((k, j) => { const { f, v } = fieldVal(k, n + j); return isDateField(f.label) && !v.trim(); });
+    return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, '') : fieldVal(k, n++).v) : off && k === 'SIGNATURE' ? '' : valueOf(k, vals))));
+  });
+  if (sig && xml.includes(SIG)) {
+    const rid = 'rIdHsSig1';
+    zip.file('word/media/hs_signature.png', sig);
+    const relsName = 'word/_rels/document.xml.rels'; let rels = await zip.file(relsName).async('string');
+    if (!rels.includes(rid)) rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hs_signature.png"/></Relationships>`);
+    zip.file(relsName, rels);
+    let ct = await zip.file('[Content_Types].xml').async('string');
+    if (!/Extension="png"/i.test(ct)) ct = ct.replace('<Default ', '<Default Extension="png" ContentType="image/png"/><Default ');
+    zip.file('[Content_Types].xml', ct);
+    for (const [pfx, uri] of [['wp', 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'], ['r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships']])
+      if (!new RegExp(`xmlns:${pfx}=`).test(xml.slice(0, 3000))) xml = xml.replace('<w:document ', `<w:document xmlns:${pfx}="${uri}" `);
+    // Dans un tableau : hauteur de la ligne (sans l'agrandir), largeur limitée à la cellule. Ailleurs : 4 cm x 1,5 cm.
+    xml = xml.replace(/<w:tr[ >][\s\S]*?<\/w:tr>/g, (tr) => {
+      if (!tr.includes(SIG)) return tr;
+      const rowH = Number((tr.match(/<w:trHeight [^>]*w:val="(\d+)"/) || [])[1] || 454);
+      return tr.replace(/<w:tc[ >][\s\S]*?<\/w:tc>/g, (tc) => {
+        if (!tc.includes(SIG)) return tc;
+        const cellW = Number((tc.match(/<w:tcW [^>]*w:w="(\d+)"[^>]*w:type="dxa"/) || [])[1] || 1700);
+        let hh = Math.min(540000, Math.max(200000, rowH * 635 * 0.82)), w = hh * 8 / 3;
+        if (w > cellW * 635 * 0.85) { w = cellW * 635 * 0.85; hh = w * 3 / 8; }
+        return sigRuns(tc, rid, Math.round(w), hh);
       });
-      zip.file(name, xml);
-    }
+    });
+    xml = sigRuns(xml, rid, 1440000, 540000);
   }
+  zip.file('word/document.xml', xml);
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 const serial = (frDate) => { const [d, m, y] = frDate.split('/').map(Number); return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(1899, 11, 30)) / 86400000); };
@@ -235,16 +302,19 @@ export function runFor(c, p) {
   }
   return r;
 }
-export async function fillFor(c, p, now = new Date(), signer = null) {
+export async function fillFor(c, p, now = new Date(), signer = null, form = null) {
   const vals = placeholders(p, now), buf = fs.readFileSync(templatePath(c));
   if (signer) { vals.SIGNE_PAR = signer.name; vals.SIGNE_LE = fr(now); }
-  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
+  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png, form) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
 }
 // signer = { id, name, png } pour un document signé
-export async function generate(c, p, { mail = true, now = new Date(), userId = null, signer = null } = {}) {
+// form : valeurs des champs {{?…}} (si absent, celles déjà enregistrées pour la période sont reprises)
+export async function generate(c, p, { mail = true, now = new Date(), userId = null, signer = null, form = undefined } = {}) {
   const run = runFor(c, p);
   if (!c.file_type || !fs.existsSync(templatePath(c))) throw new Error('Aucun modèle déposé pour ce contrôle.');
-  const out = await fillFor(c, p, now, signer);
+  if (form === undefined) form = run.form_values ? JSON.parse(run.form_values) : null;
+  else db.prepare('UPDATE control_runs SET form_values = ? WHERE id = ?').run(form ? JSON.stringify(form) : null, run.id);
+  const out = await fillFor(c, p, now, signer, form);
   const dir = path.join(ARCHIVE_DIR, String(c.id)); fs.mkdirSync(dir, { recursive: true });
   const fname = `${safe(c.name)}_${p.key}.${c.file_type}`, file = path.join(dir, fname);
   fs.writeFileSync(file, out);

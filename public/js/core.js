@@ -20,7 +20,7 @@ export function toast(msg, kind = '') {
   setTimeout(() => t.classList.add('show'), 10);
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, 3600);
 }
-export function modal(title, body, actions = [], { wide = false } = {}) {
+export function modal(title, body, actions = [], { wide = false, focus = true } = {}) {
   return new Promise((resolve) => {
     const close = (v) => { bg.remove(); resolve(v); };
     const bg = h('div', { class: 'modal-bg', onclick: (e) => { if (e.target === bg) close(null); } },
@@ -34,7 +34,7 @@ export function modal(title, body, actions = [], { wide = false } = {}) {
           } else close(a.value);
         } }, a.label))) : null));
     document.body.append(bg);
-    const f = bg.querySelector('input:not([type=checkbox]),textarea,select'); if (f) setTimeout(() => f.focus(), 50);
+    const f = focus && bg.querySelector('input:not([type=checkbox]),textarea,select'); if (f) setTimeout(() => f.focus(), 50);
   });
 }
 export const toDate = (s) => (typeof s === 'string' && /^\d{4}-\d\d-\d\d \d/.test(s) ? new Date(s.replace(' ', 'T') + 'Z') : typeof s === 'string' && /^\d{4}-\d\d-\d\d$/.test(s) ? new Date(`${s}T12:00:00`) : new Date(s));
