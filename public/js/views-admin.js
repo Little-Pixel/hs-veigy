@@ -128,15 +128,19 @@ async function tabUsers() {
 
 // ------------------------------------------------------------------ import
 function tabImport() {
-  const file = h('input', { type: 'file', accept: '.json,application/json' }), replace = h('input', { type: 'checkbox' });
-  return h('div', { class: 'card', style: { maxWidth: '620px' } }, h('h3', {}, "Importer l'ancien suivi (tableau « Suivi conformité staff »)"),
-    h('p', { class: 'muted small' }, 'Fichier JSON fourni par Claude à partir de ton tableau actuel. Les salariés sont rattachés aux équipes par leur code, les valeurs « Q3 » sont converties en « Quarter 3 ».'),
-    field('Fichier', file), h('label', { class: 'check' }, replace, 'Remplacer tout le suivi existant (sinon : ajout et mise à jour)'),
+  const file = h('input', { type: 'file', accept: '.xlsx,.json' }), replace = h('input', { type: 'checkbox' });
+  return h('div', { class: 'card', style: { maxWidth: '620px' } }, h('h3', {}, 'Importer le suivi existant'),
+    h('p', { class: 'muted small' }, 'Classeur Excel « SUIVI_DOCS_STAFF » (une section par équipe : titre, ligne « Nom », colonnes) ou fichier JSON fourni par Claude. Les salariés sont rattachés aux équipes par le titre de section, les colonnes par leur nom ; les liens des cellules sont repris. Les colonnes Email, Prochaine échéance, Statut global… sont ignorées (recalculées par l\'appli).'),
+    field('Fichier', file), h('label', { class: 'check' }, replace, 'Remplacer tout le suivi existant (sinon : ajout et mise à jour par nom)'),
     h('button', { class: 'btn primary', onclick: async () => {
       const f = file.files[0]; if (!f) { toast('Choisis le fichier', 'bad'); return; }
       if (replace.checked && !confirm('Tout le suivi actuel sera remplacé. Continuer ?')) return;
-      try { const r = await api('/api/staff/import', { method: 'POST', body: { rows: await f.text(), replace: replace.checked } }); toast(`${r.created} salarié(s) créé(s), ${r.updated} mis à jour, ${r.cells} valeurs`, 'good'); location.hash = '#/staff'; }
-      catch (e) { toast(e.message, 'bad'); }
+      try {
+        let r;
+        if (/\.xlsx$/i.test(f.name)) { const fd = new FormData(); fd.append('replace', replace.checked ? '1' : '0'); fd.append('file', f); r = await api('/api/staff/import-xlsx', { method: 'POST', form: fd }); }
+        else r = await api('/api/staff/import', { method: 'POST', body: { rows: await f.text(), replace: replace.checked } });
+        toast(`${r.created} salarié(s) créé(s), ${r.updated} mis à jour, ${r.cells} valeurs${r.unknown?.length ? ` — sections ignorées : ${r.unknown.join(', ')}` : ''}`, 'good'); location.hash = '#/staff';
+      } catch (e) { toast(e.message, 'bad'); }
     } }, 'Importer'));
 }
 

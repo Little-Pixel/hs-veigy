@@ -191,6 +191,17 @@ app.post('/api/staff/import', { preHandler: admin }, async (req) => {
   return { ok: true, ...ST.importLegacy(rows.map((r) => r.data || r), req.user.id, { replace: !!req.body?.replace }) };
 });
 
+app.post('/api/staff/import-xlsx', { preHandler: admin }, async (req) => {
+  let buf = null, replace = false;
+  for await (const part of req.parts()) {
+    if (part.type === 'file') buf = await part.toBuffer();
+    else if (part.fieldname === 'replace') replace = part.value === '1';
+  }
+  if (!buf || buf.subarray(0, 2).toString('latin1') !== 'PK') fail(400, 'Fichier Excel (.xlsx) attendu.');
+  const { rows, unknown } = await ST.rowsFromXlsx(buf);
+  if (!rows.length) fail(400, 'Aucun salarié trouvé : le classeur doit avoir une section par équipe (titre, puis une ligne « Nom » avec les colonnes).');
+  return { ok: true, ...ST.importLegacy(rows, req.user.id, { replace }), unknown };
+});
 // équipes et colonnes
 app.post('/api/admin/teams', { preHandler: admin }, async (req) => {
   const label = str(req.body?.label, 80); if (!label) fail(400, 'Nom obligatoire');

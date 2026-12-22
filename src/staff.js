@@ -187,3 +187,43 @@ export function importLegacy(rows, userId, { replace = false } = {}) {
   audit(userId, 'import suivi staff', { created, updated, skipped, cells: cellsN, replace });
   return { created, updated, skipped, cells: cellsN };
 }
+
+// Import direct du classeur Excel « SUIVI_DOCS_STAFF » : une section par équipe (titre, puis ligne « Nom » + colonnes).
+const norm = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+export async function rowsFromXlsx(buf) {
+  const ExcelJS = (await import('exceljs')).default;
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(buf);
+  const teams = db.prepare('SELECT * FROM teams').all(), fields = db.prepare('SELECT * FROM fields').all();
+  const text = (c) => { const v = c.value; if (v === null || v === undefined) return ''; if (v instanceof Date) return v; if (typeof v === 'object') return v.result ?? v.text ?? (v.richText ? v.richText.map((x) => x.text).join('') : ''); return v; };
+  const link = (c) => { const v = c.value; return c.hyperlink || (v && typeof v === 'object' && v.hyperlink) || ''; };
+  const rows = [], unknown = new Set();
+  wb.eachSheet((ws) => {
+    let team = null, cols = null;
+    for (let r = 1; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      let first = 0; for (let c = 1; c <= Math.min(ws.columnCount, 4); c++) { if (String(text(row.getCell(c))).trim()) { first = c; break; } }
+      if (!first) { cols = null; continue; }
+      const a = String(text(row.getCell(first))).trim();
+      if (norm(a) === 'nom') {
+        const prev = ws.getRow(r - 1), title = String(text(prev.getCell(first))).trim();
+        team = teams.find((t) => norm(t.label) === norm(title)) || teams.find((t) => norm(title).includes(norm(t.label)) || norm(t.label).includes(norm(title))) || null;
+        if (!team) { unknown.add(title || ws.name); cols = null; continue; }
+        cols = [];
+        for (let c = first + 1; c <= ws.columnCount; c++) {
+          const f = fields.find((x) => x.team_id === team.id && norm(x.label) === norm(text(row.getCell(c))));
+          if (f) cols.push([c, f]);
+        }
+        continue;
+      }
+      if (!cols || !team) continue;
+      const values = {};
+      for (const [c, f] of cols) {
+        const cell = row.getCell(c); let v = text(cell);
+        if (v instanceof Date) v = v.toISOString().slice(0, 10);
+        values[f.key] = { v: String(v).trim(), link: link(cell) };
+      }
+      rows.push({ category: team.code, name: a, values });
+    }
+  });
+  return { rows, unknown: [...unknown] };
+}
