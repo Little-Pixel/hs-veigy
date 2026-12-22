@@ -202,8 +202,8 @@ export async function fillPdf(buf, vals, stamp, pos = 'haut-droite', sig = null)
   if (sig) {
     const img = await pdf.embedPng(sig), last = pdf.getPages().at(-1), f = await pdf.embedFont(StandardFonts.Helvetica);
     const { width } = last.getSize(), w = 120, hh = (img.height / img.width) * w;
-    last.drawText(subst('Signé par {{SIGNE_PAR}} le {{SIGNE_LE}}', vals).replace(/[^\x20-\xFF]/g, ''), { x: width - w - 170, y: 30, size: 8, font: f });
-    last.drawImage(img, { x: width - w - 30, y: 18, width: w, height: hh });
+    last.drawText(subst('Signé par {{SIGNE_PAR}} le {{SIGNE_LE}}', vals).replace(/[^\x20-\xFF]/g, ''), { x: width - w - 170, y: 62, size: 8, font: f });
+    last.drawImage(img, { x: width - w - 30, y: 52, width: w, height: hh });
   }
   const font = await pdf.embedFont(StandardFonts.HelveticaBold);
   const text = subst(stamp || 'Période : {{PERIODE}}', vals).replace(/[^\x20-\xFF]/g, '');
