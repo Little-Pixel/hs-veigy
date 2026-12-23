@@ -460,9 +460,11 @@ export function controlsState(now = new Date()) {
   const today = iso(now);
   return db.prepare('SELECT * FROM controls ORDER BY active DESC, sort, category, name').all().map((c) => {
     const cur = periodOf(c.periodicity, now), tgt = targetPeriod(c, now);
-    const runs = db.prepare('SELECT r.*, u.initials completed_initials, s.initials signed_initials, v.initials visa_initials FROM control_runs r LEFT JOIN users u ON u.id = r.completed_by LEFT JOIN users s ON s.id = r.signed_by LEFT JOIN users v ON v.id = r.visa_by WHERE r.control_id = ? ORDER BY start_day DESC LIMIT 24').all(c.id);
+    // Une feuille remplie et signée dans l'app (champs à remplir) vaut contrôle fait, même sans scan papier
+    const runs = db.prepare('SELECT r.*, u.initials completed_initials, s.initials signed_initials, v.initials visa_initials FROM control_runs r LEFT JOIN users u ON u.id = r.completed_by LEFT JOIN users s ON s.id = r.signed_by LEFT JOIN users v ON v.id = r.visa_by WHERE r.control_id = ? ORDER BY start_day DESC LIMIT 24').all(c.id)
+      .map((r) => ({ ...r, done_at: r.completed_at || (c.form_fields && r.signed_at ? r.signed_at : null), done_app: !r.completed_at && !!(c.form_fields && r.signed_at) }));
     const current = runs.find((r) => r.period === cur.key) || null;
-    const overdue = runs.filter((r) => r.end_day < today && !r.completed_at && r.generated_at).map((r) => r.period);
+    const overdue = runs.filter((r) => r.end_day < today && !r.done_at && r.generated_at).map((r) => r.period);
     const prepAt = (p) => { const a = addDays(p.start, -(c.offset_days || 0)); a.setHours(c.gen_hour ?? 6, 0, 0, 0); return a; };
     const tgtDone = runs.find((r) => r.period === tgt.key)?.generated_at;
     const np = tgtDone || prepAt(tgt) < createdAt(c) ? nextPeriod(tgt, c.periodicity) : tgt;

@@ -213,19 +213,19 @@ export async function viewControl(id) {
   } });
   const pdate = h('input', { type: 'date', value: today, style: { width: '170px' } });
   const runRow = (r) => {
-    const late = !r.completed_at && r.generated_at && r.end_day < today;
+    const late = !r.done_at && r.generated_at && r.end_day < today;
     return h('tr', {},
       h('td', {}, h('b', {}, r.period), h('div', { class: 'muted small' }, `${fmtDate(r.start_day)} → ${fmtDate(r.end_day)}`)),
       h('td', {}, r.generated_at ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/file`); } }, `⬇ ${fmtDateTime(r.generated_at)}`) : '—'),
       h('td', {}, r.signed_at ? h('span', { class: 'chip green', title: `Signé le ${fmtDateTime(r.signed_at)}` }, `✍ ${r.signed_initials || ''}`) : c.sign_required && r.generated_at ? h('span', { class: 'chip amber' }, 'à signer') : '—'),
       h('td', {}, r.mailed_at ? h('span', { class: 'chip green' }, `envoyé ${fmtDateTime(r.mailed_at)}`) : r.mail_error ? h('span', { class: 'chip red', title: r.mail_error }, 'échec envoi') : h('span', { class: 'chip gray' }, 'non envoyé')),
-      h('td', {}, r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.done_on || r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}${r.visa_at ? ' · visa ✍' : ''}`),
+      h('td', {}, r.done_app ? h('span', { class: 'chip green', title: 'Feuille remplie et signée dans l\'app' }, `fait dans l'app ${fmtDate(r.signed_at)}${r.signed_initials ? ` · ${r.signed_initials}` : ''}`) : r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.done_on || r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}${r.visa_at ? ' · visa ✍' : ''}`),
         r.completed_file ? h('a', { class: 'lnk', href: '#', title: 'Document complété', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/completed`); } }, ' 📎') : null]
         : h('span', { class: `chip ${late ? 'red' : 'amber'}` }, late ? 'non complété' : 'à compléter')),
       h('td', { style: { whiteSpace: 'normal', maxWidth: '260px' }, class: 'small' }, r.comment || ''),
       h('td', {}, isAdmin() ? h('div', { class: 'row' },
         c.form_fields && !r.completed_at && (r.end_day >= today || (r.signed_at && r.end_day >= recent)) ? h('button', { class: 'btn small', onclick: () => openFill(c, [{ key: r.period, label: r.period, start: r.start_day }]) }, r.signed_at ? '✎ Corriger' : '✎ Remplir') : null,
-        !r.completed_at && r.generated_at ? h('button', { class: 'btn small primary', onclick: () => completeRun(r) }, '✓ Fait') : null,
+        !r.completed_at && r.generated_at ? h('button', { class: `btn small ${r.done_app ? '' : 'primary'}`, title: r.done_app ? 'Facultatif : joindre le scan de la feuille papier (ajouté au verso)' : '', onclick: () => completeRun(r) }, r.done_app ? '📎 Scan' : '✓ Fait') : null,
         r.completed_at ? h('button', { class: 'btn small', onclick: () => completeRun(r) }, 'Modifier') : null,
         r.completed_at ? h('button', { class: 'btn small ghost', onclick: async () => { await api(`/api/runs/${r.id}/uncomplete`, { method: 'POST', body: {} }); emit('refresh'); } }, 'Rouvrir') : null,
         r.generated_at ? h('button', { class: 'btn small ghost', title: 'Renvoyer par e-mail', onclick: async () => { try { await api(`/api/runs/${r.id}/mail`, { method: 'POST', body: {} }); toast('E-mail envoyé', 'good'); emit('refresh'); } catch (e) { toast(e.message, 'bad'); } } }, '✉') : null) : null));

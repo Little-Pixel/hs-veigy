@@ -6,7 +6,7 @@ export function ctlStatus(c) {
   if (!c.has_template) return { color: 'gray', text: 'Modèle à déposer' };
   if (c.to_sign?.length) return { color: 'amber', text: `${c.to_sign.length} document(s) à signer` };
   if (c.overdue.length) return { color: 'red', text: `${c.overdue.length} période(s) non complétée(s)` };
-  if (c.current?.completed_at) return { color: 'green', text: 'Fait pour la période' };
+  if (c.current?.done_at) return { color: 'green', text: 'Fait pour la période' };
   if (c.current?.generated_at) return { color: 'amber', text: `À compléter avant le ${fmtDate(c.current_period.end)}` };
   return { color: 'gray', text: `Prochain envoi le ${fmtDateTime(c.next_generation.at)}` };
 }
@@ -31,7 +31,7 @@ export async function viewHome() {
       d.audit ? h('a', { class: `kpi ${d.audit.red ? 'red' : d.audit.amber ? 'amber' : 'green'}`, href: '#/audit' }, h('b', {}, `${d.audit.rate} %`), h('span', {}, `audit prêt (${d.audit.green}/${d.audit.total})${d.audit.red ? ` · ${d.audit.red} non conforme(s)` : ''}`)) : null,
       h('a', { class: 'kpi amber', href: '#/staff' }, h('b', {}, s.amber), h('span', {}, 'à surveiller')),
       h('a', { class: 'kpi red', href: '#/staff' }, h('b', {}, s.red), h('span', {}, 'à corriger')),
-      h('a', { class: `kpi ${late.length ? 'red' : 'green'}`, href: '#/controles' }, h('b', {}, `${d.controls.filter((c) => c.current?.completed_at).length}/${d.controls.length}`), h('span', {}, 'contrôles faits sur la période'))),
+      h('a', { class: `kpi ${late.length ? 'red' : 'green'}`, href: '#/controles' }, h('b', {}, `${d.controls.filter((c) => c.current?.done_at).length}/${d.controls.length}`), h('span', {}, 'contrôles faits sur la période'))),
     h('div', { class: 'grid g2' },
       h('div', { class: 'card' }, h('h3', {}, 'Échéances des 60 prochains jours'),
         s.deadlines.length ? h('div', { class: 'list' }, s.deadlines.slice(0, 12).map((x) => h('a', { class: 'li', href: `#/staff/${x.team_id}?e=${x.employee_id}` }, h('span', { class: `dot ${x.color}` }),

@@ -123,7 +123,7 @@ app.get('/api/me', { preHandler: guard('viewer', { allowMustChange: true }) }, a
 app.get('/api/home', { preHandler: viewer }, async () => {
   const o = ST.overview(), controls = CT.controlsState().filter((c) => c.active);
   const s = ST.reminderSettings();
-  return { staff: o, controls: controls.map((c) => ({ id: c.id, name: c.name, category: c.category, periodicity: c.periodicity, has_template: c.has_template, current_period: c.current_period, current: c.current && { generated_at: c.current.generated_at, completed_at: c.current.completed_at, id: c.current.id }, overdue: c.overdue, next_generation: c.next_generation, to_sign: c.to_sign, sign_required: c.sign_required })),
+  return { staff: o, controls: controls.map((c) => ({ id: c.id, name: c.name, category: c.category, periodicity: c.periodicity, has_template: c.has_template, current_period: c.current_period, current: c.current && { generated_at: c.current.generated_at, completed_at: c.current.completed_at, done_at: c.current.done_at, id: c.current.id }, overdue: c.overdue, next_generation: c.next_generation, to_sign: c.to_sign, sign_required: c.sign_required })),
     reminders: { on: s.staff_reminders_on === '1', weekly_day: s.staff_weekly_day, weekly_hour: s.staff_weekly_hour, last_weekly: meta('staff_weekly_last'), last_alert: meta('staff_alert_last'), pending_alerts: ST.pendingAlerts().length },
     mail_ready: !!meta('smtp_host'),
     audit: (() => { try { const a = AU.state(); return a && { ...a.summary, title: a.title, soon: Object.values(a.docs).filter((d) => d.status !== 'green').length }; } catch { return null; } })(),
