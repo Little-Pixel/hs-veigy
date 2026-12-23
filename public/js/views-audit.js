@@ -17,29 +17,56 @@ async function importCatalog() {
   } }]);
 }
 
+// Photo réduite à 2000 px en JPEG (les photos d'iPhone, HEIC compris, sont converties par le navigateur)
+async function compress(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    const k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const cv = document.createElement('canvas'); cv.width = Math.round(img.naturalWidth * k); cv.height = Math.round(img.naturalHeight * k);
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    return await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.85));
+  } finally { URL.revokeObjectURL(url); }
+}
 function addEvidence(key, doc, after) {
   const today = new Date().toISOString().slice(0, 10);
   const label = h('input', { value: doc.label }), d = h('input', { type: 'date', value: today }), v = h('input', { type: 'date' });
   const file = h('input', { type: 'file', accept: '.pdf,.jpg,.jpeg,.png,.docx,.xlsx,.doc,.xls,.msg,.eml' }), url = h('input', { type: 'url', placeholder: 'https://davidlloyd.sharepoint.com/…' }), note = h('input', { placeholder: 'ex. 2 réserves, OT Expansive 4521 en cours' });
+  // Photos : appareil photo (capture) ou galerie, plusieurs possibles
+  const photos = [], thumbs = h('div', { class: 'thumbs' });
+  const addPhotos = async (inp) => {
+    for (const f of inp.files) { try { const b = await compress(f); photos.push(b); const u = URL.createObjectURL(b);
+      const t = h('div', { class: 'thumb' }, h('img', { src: u, alt: '' }), h('button', { type: 'button', title: 'Retirer', onclick: () => { photos.splice(photos.indexOf(b), 1); t.remove(); } }, '✕')); thumbs.append(t); } catch { toast('Photo illisible', 'bad'); } }
+    inp.value = '';
+  };
+  const cam = h('input', { type: 'file', accept: 'image/*', capture: 'environment', style: { display: 'none' }, onchange: () => addPhotos(cam) });
+  const gal = h('input', { type: 'file', accept: 'image/*', multiple: true, style: { display: 'none' }, onchange: () => addPhotos(gal) });
+  const photoBox = h('div', { class: 'photobox' },
+    h('div', { class: 'row' }, h('button', { type: 'button', class: `btn ${doc.photo ? 'primary' : ''}`, onclick: () => cam.click() }, '📷 Prendre une photo'), h('button', { type: 'button', class: 'btn ghost', onclick: () => gal.click() }, '🖼 Depuis la galerie'), cam, gal),
+    thumbs, h('small', { class: 'muted' }, 'Les photos sont regroupées dans un PDF horodaté (date, heure, intitulé).'));
+  const other = h('div', {}, field('Fichier (rapport, attestation, scan)', file), field('…ou lien SharePoint', url, 'Pour les documents nominatifs du personnel, mets uniquement le lien SharePoint.'));
   return modal('Classer un justificatif', h('div', {},
     h('p', { class: 'muted', style: { marginTop: 0 } }, doc.label, doc.hint ? h('br') : null, doc.hint ? h('small', {}, doc.hint) : null),
+    doc.photo ? h('p', { class: 'note' }, '📷 Ce point prouve un affichage : prends une photo sur place (un scan du document ne suffit pas).') : null,
+    photoBox,
+    doc.photo ? h('details', {}, h('summary', { class: 'muted small' }, 'Autre justificatif (fichier ou lien)'), other) : other,
     field('Intitulé', label),
-    h('div', { class: 'grid g2' }, field('Date du document (visite, rapport…)', d), field('Valable jusqu\'au', v, doc.freq_months ? `Laisser vide : ${freqTxt(doc.freq_months)}, calculé à partir de la date du document` : 'Laisser vide si pas d\'échéance')),
-    field('Fichier (rapport, attestation, photo)', file), field('…ou lien SharePoint', url, 'Pour les documents nominatifs du personnel, mets uniquement le lien SharePoint.'),
+    h('div', { class: 'grid g2' }, field('Date du document / de la photo', d), field('Valable jusqu\'au', v, doc.freq_months ? `Laisser vide : ${freqTxt(doc.freq_months)}, calculé à partir de la date` : 'Laisser vide si pas d\'échéance')),
     field('Remarque', note)), [{ label: 'Annuler' }, { label: 'Classer', class: 'primary', onclick: async () => {
-    if (!file.files[0] && !url.value.trim()) { toast('Joins un fichier ou colle un lien', 'bad'); return false; }
+    if (!photos.length && !file.files[0] && !url.value.trim()) { toast('Prends une photo, joins un fichier ou colle un lien', 'bad'); return false; }
+    if (photos.length && file.files[0]) { toast('Photos ou fichier, pas les deux à la fois', 'bad'); return false; }
     const fd = new FormData();
     fd.append('doc_key', key); fd.append('label', label.value); fd.append('doc_date', d.value); fd.append('valid_until', v.value); fd.append('url', url.value.trim()); fd.append('note', note.value);
+    photos.forEach((b, i) => fd.append('photo', b, `photo_${i + 1}.jpg`));
     if (file.files[0]) fd.append('file', file.files[0]);
-    await api('/api/audit/evidence', { method: 'POST', form: fd }); toast('Justificatif classé', 'good'); after?.(); return true;
-  } }], { wide: true });
+    await api('/api/audit/evidence', { method: 'POST', form: fd }); toast(photos.length ? `Photo${photos.length > 1 ? 's' : ''} classée${photos.length > 1 ? 's' : ''}` : 'Justificatif classé', 'good'); after?.(); return true;
+  } }], { wide: true, focus: false });
 }
-
 async function docModal(key, after) {
   const st = await api('/api/audit'), d = st.docs[key], usedBy = st.points.filter((p) => (p.docs || []).includes(key));
   const reopen = () => { emit('refresh'); docModal(key, after); };
-  const rows = d.list.map((e) => h('div', { class: 'li' }, h('span', { class: `dot ${e === d.latest ? d.status : 'gray'}` }),
-    h('div', { class: 'grow' }, h('b', {}, e.label || d.label), h('small', {}, `Document du ${fmtDate(e.doc_date)}${e.expires ? ` · valable jusqu'au ${fmtDate(e.expires)}` : ''}${e.by_name ? ` · classé par ${e.by_name}` : ''}${e.note ? ` · ${e.note}` : ''}`)),
+  const rows = d.list.map((e) => h('div', { class: 'li' }, h('span', { class: `dot ${e.id === d.latest?.id ? d.status : 'gray'}` }),
+    h('div', { class: 'grow' }, h('b', {}, e.kind === 'photo' ? '📷 ' : '', e.label || d.label), h('small', {}, `${e.kind === 'photo' ? 'Photo' : 'Document'} du ${fmtDate(e.doc_date)}${e.expires ? ` · valable jusqu'au ${fmtDate(e.expires)}` : ''}${e.by_name ? ` · classé par ${e.by_name}` : ''}${e.note ? ` · ${e.note}` : ''}`)),
     e.file ? h('button', { class: 'btn small', onclick: () => download(`/api/audit/evidence/${e.id}/file`) }, '⬇ Fichier') : null,
     e.url ? h('a', { class: 'btn small', href: e.url, target: '_blank', rel: 'noopener' }, '↗ Lien') : null,
     isAdmin() ? h('button', { class: 'btn small ghost', title: 'Retirer', onclick: async () => { await api(`/api/audit/evidence/${e.id}`, { method: 'DELETE' }); toast('Retiré'); document.querySelector('.modal-bg')?.remove(); reopen(); } }, '✕') : null));
@@ -117,7 +144,7 @@ export async function viewAudit(tab = 'points') {
   const fbtn = (k, l) => h('button', { class: `btn small ${filter === k ? 'primary' : ''}`, onclick: () => { filter = k; emit('refresh'); } }, l);
   const listBox = h('div');
   const compChips = (p) => [
-    ...p.comp.docs.map((c) => chip(c.status, `📄 ${short(c.label)}`, { title: `${c.label} — ${c.text}` })),
+    ...p.comp.docs.map((c) => chip(c.status, `${st.docs?.[c.key]?.photo ? '📷' : '📄'} ${short(c.label)}`, { title: `${c.label} — ${c.text}` })),
     ...p.comp.controls.map((c) => chip(c.status, `📋 ${c.label.replace(/\s*—\s*$/, '')}`, { title: c.text })),
     ...p.comp.staff.map((c) => chip(c.status, `👥 ${c.label}`, { title: c.text })),
     ...(p.comp.attest.length ? [chip(p.comp.attest.reduce((a, c) => ({ red: 3, amber: 2, green: 1, gray: 0 }[c.status] > { red: 3, amber: 2, green: 1, gray: 0 }[a] ? c.status : a), 'green'), `✔ ${p.comp.attest.filter((c) => c.status === 'green').length}/${p.comp.attest.length} vérif.`)] : []),

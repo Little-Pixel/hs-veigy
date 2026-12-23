@@ -475,24 +475,31 @@ const PROOF_EXT = ['.pdf', '.jpg', '.jpeg', '.png', '.docx', '.xlsx', '.doc', '.
 const dayOrNull = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null);
 app.post('/api/audit/evidence', { preHandler: admin }, async (req) => {
   const cat = AU.catalog(); if (!cat) fail(400, 'Importe d\'abord le référentiel');
-  const v = {}; let upload = null;
+  const v = {}, uploads = [];
   if (req.isMultipart()) {
-    for await (const part of req.parts()) {
+    for await (const part of req.parts({ limits: { files: 8, fileSize: 25 * 1024 * 1024 } })) {
       if (part.type === 'file') {
         const ext = path.extname(part.filename).toLowerCase();
         if (!PROOF_EXT.includes(ext)) fail(400, 'Formats acceptés : PDF, images, Word, Excel, e-mail.');
-        const buf = await part.toBuffer(); if (buf.length) upload = { ext, buf, name: path.basename(part.filename).slice(0, 150) };
+        const buf = await part.toBuffer(); if (buf.length) uploads.push({ ext, buf, name: path.basename(part.filename).slice(0, 150), field: part.fieldname });
       } else v[part.fieldname] = part.value;
     }
   } else Object.assign(v, req.body || {});
   const key = str(v.doc_key, 60); if (!cat.documents[key]) fail(400, 'Document inconnu');
   const url = str(v.url, 1000); if (url && !/^https:\/\//i.test(url)) fail(400, 'Le lien doit commencer par https://');
-  if (!upload && !url) fail(400, 'Joins un fichier ou colle un lien (SharePoint…)');
+  if (!uploads.length && !url) fail(400, 'Prends une photo, joins un fichier ou colle un lien (SharePoint…)');
   const docDate = dayOrNull(v.doc_date); if (!docDate) fail(400, 'Date du document manquante');
-  let file = null;
-  if (upload) { const f = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${upload.ext}`; fs.writeFileSync(path.join(AU.PROOF_DIR, f), upload.buf); file = f; }
-  const id = db.prepare('INSERT INTO audit_evidence (doc_key, label, doc_date, valid_until, file, file_name, url, note, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(key, str(v.label, 200) || cat.documents[key].label, docDate, dayOrNull(v.valid_until), file, upload?.name || null, url || null, str(v.note, 1000) || null, req.user.id, new Date().toISOString()).lastInsertRowid;
+  const label = str(v.label, 200) || cat.documents[key].label;
+  // Photos (prises avec l'appareil ou choisies) : regroupées dans un PDF horodaté. Sinon : un seul fichier.
+  const photos = uploads.filter((u) => u.field === 'photo' && ['.jpg', '.jpeg', '.png'].includes(u.ext));
+  let file = null, fileName = null, kind = null, buf = null, ext = null;
+  if (photos.length) {
+    buf = await AU.photosToPdf(photos, label, mailSettings().club_name || 'David Lloyd Veigy'); ext = '.pdf'; kind = 'photo';
+    fileName = `Photo_${key}_${docDate}.pdf`;
+  } else if (uploads.length) { if (uploads.length > 1) fail(400, 'Un seul fichier à la fois (ou plusieurs photos)'); ({ buf, ext } = uploads[0]); fileName = uploads[0].name; }
+  if (buf) { const f = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`; fs.writeFileSync(path.join(AU.PROOF_DIR, f), buf); file = f; }
+  const id = db.prepare('INSERT INTO audit_evidence (doc_key, label, doc_date, valid_until, file, file_name, url, note, created_by, created_at, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(key, label, docDate, dayOrNull(v.valid_until), file, fileName, url || null, str(v.note, 1000) || null, req.user.id, new Date().toISOString(), kind).lastInsertRowid;
   audit(req.user.id, 'justificatif d\'audit classé', { doc: key, id }); return { ok: true, id };
 });
 app.delete('/api/audit/evidence/:id', { preHandler: admin }, async (req) => {

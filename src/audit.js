@@ -5,6 +5,7 @@ import path from 'node:path';
 import { db, FILES_DIR } from './db.js';
 import { teamsFull } from './staff.js';
 import { evalCell } from '../public/js/eval.js';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
 export const AUDIT_DIR = path.join(FILES_DIR, 'audit');
 export const PROOF_DIR = path.join(AUDIT_DIR, 'preuves');
@@ -17,7 +18,7 @@ CREATE TABLE IF NOT EXISTS audit_evidence (
   file TEXT, file_name TEXT, url TEXT, note TEXT,
   created_by INTEGER, created_at TEXT NOT NULL, deleted_at TEXT
 );
-CREATE INDEX IF NOT EXISTS audit_evidence_key ON audit_evidence(doc_key);
+CREATE INDEX IF NOT EXISTS audit_evidence_key_i ON audit_evidence(doc_key);
 CREATE TABLE IF NOT EXISTS audit_attest (
   point_id TEXT NOT NULL, idx INTEGER NOT NULL, status TEXT NOT NULL, note TEXT, at TEXT NOT NULL, by INTEGER,
   PRIMARY KEY (point_id, idx)
@@ -25,6 +26,25 @@ CREATE TABLE IF NOT EXISTS audit_attest (
 CREATE TABLE IF NOT EXISTS audit_point (
   point_id TEXT PRIMARY KEY, na INTEGER NOT NULL DEFAULT 0, note TEXT, at TEXT, by INTEGER
 );`);
+
+if (!db.prepare('PRAGMA table_info(audit_evidence)').all().some((c) => c.name === 'kind')) db.exec('ALTER TABLE audit_evidence ADD COLUMN kind TEXT');
+
+// Photos d'affichage : une page PDF par photo, horodatée (date et heure de prise en compte, intitulé, club).
+export async function photosToPdf(images, label, club, when = new Date()) {
+  const pdf = await PDFDocument.create(), f = await pdf.embedFont(StandardFonts.Helvetica), fb = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const clean = (t) => String(t).replace(/[^\x20-\xFF]/g, '');
+  const stamp = clean(`Photo du ${when.toLocaleString('fr-FR', { timeZone: 'Europe/Paris', dateStyle: 'long', timeStyle: 'short' })}${club ? ` - ${club}` : ''}`);
+  for (const [i, im] of images.entries()) {
+    const img = im.ext === '.png' ? await pdf.embedPng(im.buf) : await pdf.embedJpg(im.buf);
+    const land = img.width > img.height, W = land ? 841.89 : 595.28, H = land ? 595.28 : 841.89;
+    const page = pdf.addPage([W, H]), k = Math.min((W - 40) / img.width, (H - 80) / img.height);
+    page.drawImage(img, { x: (W - img.width * k) / 2, y: 58 + (H - 78 - img.height * k), width: img.width * k, height: img.height * k });
+    page.drawRectangle({ x: 20, y: 14, width: W - 40, height: 36, color: rgb(0.94, 0.97, 0.95), borderColor: rgb(0.18, 0.42, 0.31), borderWidth: 0.8 });
+    page.drawText(clean(label).slice(0, 120), { x: 28, y: 35, size: 9, font: fb, color: rgb(0.18, 0.42, 0.31) });
+    page.drawText(`${stamp}${images.length > 1 ? ` - ${i + 1}/${images.length}` : ''} - Registre H&S`, { x: 28, y: 21, size: 8, font: f, color: rgb(0.25, 0.25, 0.25) });
+  }
+  return Buffer.from(await pdf.save());
+}
 
 export const WINDOW_DAYS = 92; // un trimestre : fenêtre des contrôles et validité d'une vérification
 export const SOON_DAYS = 30;
