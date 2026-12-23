@@ -115,7 +115,7 @@ function buildForm(fields, val) {
   const empties = () => { let n = 0; for (const r of rows) { const fs = Object.values(r.byLabel); if (fs.some((f) => /^date\b/i.test(f.label) && !inputs[f.i].value.trim())) continue; n += fs.filter((f) => !f.optional && !f.auto && !inputs[f.i].value.trim()).length; } return n + loose.filter((f) => !f.optional && !f.auto && !inputs[f.i].value.trim()).length; };
   const el = h('div', {},
     loose.length ? h('div', { class: 'grid g2 floose' }, loose.map((f) => h('div', { class: (f.lines || 1) > 1 ? 'span2' : '' }, field(f.label, inputs[f.i])))) : null,
-    grid, rows.length ? h('p', { class: 'muted small' }, 'Une ligne dont la date est vide reste vierge sur la feuille (pas de signature).') : null);
+    grid, fields.some((f) => f.table && /^date\b/i.test(f.label)) ? h('p', { class: 'muted small' }, 'Une ligne dont la date est vide reste vierge sur la feuille (pas de signature).') : null);
   return { el, values, empties };
 }
 // Remplissage des champs du modèle + signature. sel = [{ key, label, start }]
@@ -124,14 +124,20 @@ async function openFill(c, sel) {
   const one = sel.length === 1, fields = spec.fields;
   const form = buildForm(fields, (f) => (one && spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : f.def));
   const pad = sigPad(); let warned = false;
+  // 2e signature : personne qui a réalisé le contrôle (souvent la même que le signataire)
+  const pad2 = spec.sig2 ? sigPad() : null, same = h('input', { type: 'checkbox', checked: true });
+  const box2 = pad2 ? h('div', { style: { display: 'none' } }, h('p', { class: 'muted small' }, 'À faire signer par la personne qui a réalisé le contrôle (nom saisi plus haut).'), pad2.el) : null;
+  if (pad2) same.addEventListener('change', () => { box2.style.display = same.checked ? 'none' : ''; });
   const body = h('div', {},
     h('p', { class: 'muted', style: { marginTop: 0 } }, one ? `${spec.period.label}${spec.signed_at ? ' — déjà signé : une nouvelle signature remplace le document.' : ''}` : `${sel.length} périodes (${sel.map((u) => u.key).join(', ')}) : les mêmes valeurs seront utilisées pour chacune.`),
     form.el,
-    h('div', { class: 'section' }, 'Signature'), pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`));
+    pad2 ? h('div', {}, h('div', { class: 'section' }, 'Signature de la personne qui a réalisé le contrôle'), h('label', { class: 'check' }, same, ' C\'est moi (ma signature est utilisée deux fois)'), box2) : null,
+    h('div', { class: 'section' }, pad2 ? 'Ma signature (HSO / validation)' : 'Signature'), pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`));
   const sign = async () => {
     if (pad.isEmpty()) { toast('Signe dans le cadre', 'bad'); return false; }
+    if (pad2 && !same.checked && pad2.isEmpty()) { toast('Il manque la signature de la personne qui a réalisé le contrôle', 'bad'); return false; }
     const n = form.empties(); if (n && !warned) { warned = true; toast(`${n} champ(s) vide(s) — clique encore sur Signer pour signer quand même`, 'bad'); return false; }
-    const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: pad.toDataURL(), values: form.values() } });
+    const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: pad.toDataURL(), values: form.values(), ...(pad2 && !same.checked ? { signature2: pad2.toDataURL() } : {}) } });
     const err = r.res.filter((x) => x.error); toast(err.length ? err[0].error : `${r.res.length} document(s) signé(s)${r.res.some((x) => x.sent) ? ', envoi en cours' : ''}`, err.length ? 'bad' : 'good');
     emit('refresh'); return true;
   };

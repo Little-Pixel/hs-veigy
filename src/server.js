@@ -404,13 +404,14 @@ app.post('/api/controls/:id/sign', { preHandler: admin }, async (req) => {
   const png = sigPng(req.body?.signature), dates = (Array.isArray(req.body?.dates) ? req.body.dates : []).slice(0, 12);
   if (!dates.length) fail(400, 'Aucune période choisie');
   const form = formValues(req.body?.values);
+  const png2 = req.body?.signature2 ? sigPng(req.body.signature2) : null;
   const res = [];
   for (const d of dates) {
     const dt = dateParam(d); if (!dt) continue;
     const p = CT.periodOf(c.periodicity, dt), at = new Date(p.start); at.setDate(at.getDate() - (c.offset_days || 0)); at.setHours(c.gen_hour ?? 6, 0, 0, 0);
     const sendNow = new Date() >= at;
     try {
-      await CT.generate(c, p, { mail: sendNow, signer: { id: req.user.id, name: req.user.name, png }, ...(form ? { form } : {}) });
+      await CT.generate(c, p, { mail: sendNow, signer: { id: req.user.id, name: req.user.name, png, png2 }, ...(form ? { form } : {}) });
       res.push({ period: p.key, sent: sendNow });
     } catch (e) { res.push({ period: p.key, error: e.message }); }
   }
@@ -427,7 +428,7 @@ app.get('/api/controls/:id/form', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
   const p = dateParam(req.query.date) ? CT.periodOf(c.periodicity, dateParam(req.query.date)) : CT.targetPeriod(c);
   const run = db.prepare('SELECT form_values, signed_at FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
-  return { period: { key: p.key, label: p.label }, fields: CT.fieldDefaults(await CT.formSpec(c), p), values: run?.form_values ? JSON.parse(run.form_values) : null, signed_at: run?.signed_at || null };
+  return { period: { key: p.key, label: p.label }, fields: CT.fieldDefaults(await CT.formSpec(c), p), sig2: await CT.hasSig2(c), values: run?.form_values ? JSON.parse(run.form_values) : null, signed_at: run?.signed_at || null };
 });
 // Enregistrement des champs sans signer (brouillon) : le document non signé est régénéré, rien n'est envoyé.
 app.post('/api/controls/:id/draft', { preHandler: admin }, async (req) => {

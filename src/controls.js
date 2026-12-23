@@ -153,7 +153,14 @@ export function scanFields(xml) {
   }
   return out;
 }
-const specCache = new Map();
+const specCache = new Map(), flagCache = new Map();
+// Le modèle prévoit-il une 2e signature ({{SIGNATURE_2}}, personne qui a réalisé le contrôle) ?
+export async function hasSig2(c) {
+  if (c.file_type !== 'docx' || !fs.existsSync(templatePath(c))) return false;
+  const f = templatePath(c), k = `${f}:${fs.statSync(f).mtimeMs}`;
+  if (!flagCache.has(k)) { const zip = await JSZip.loadAsync(fs.readFileSync(f)); flagCache.set(k, /SIGNATURE_2/.test(joinedText(await zip.file('word/document.xml').async('string')))); }
+  return flagCache.get(k);
+}
 // Nombre de champs à remplir du modèle (mis à jour au dépôt du modèle et au démarrage)
 export async function refreshFormCount(c) {
   const n = (await formSpec(c).catch(() => [])).length;
@@ -172,7 +179,7 @@ export async function formSpec(c) {
   }
   return specCache.get(k);
 }
-const SIG = '\u00a7SIG\u00a7';
+const SIG = '\u00a7SIG\u00a7', SIG2 = '\u00a7SIG2\u00a7';
 let sigId = 0;
 function sigDrawing(rid, w, hgt) {
   return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${w}" cy="${Math.round(hgt)}"/><wp:docPr id="${9000 + (sigId++ % 900)}" name="Signature"/>`
@@ -182,23 +189,25 @@ function sigDrawing(rid, w, hgt) {
     + '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
 }
 // Taille réelle du PNG (largeur, hauteur) pour garder les proportions du tracé
-let sigRatio = 8 / 3;
+const sigRatio = 8 / 3;
 const pngRatio = (png) => { try { const w = png.readUInt32BE(16), h = png.readUInt32BE(20); return w && h ? w / h : 8 / 3; } catch { return 8 / 3; } };
-function sigRuns(xml, rid, W, Hh) {
+function sigRuns(xml, rid, W, Hh, mark = SIG, ratio = sigRatio) {
   // ajuste dans le cadre W x Hh sans déformer
-  if (W / Hh > sigRatio) W = Math.round(Hh * sigRatio); else Hh = W / sigRatio;
+  if (W / Hh > ratio) W = Math.round(Hh * ratio); else Hh = W / ratio;
   return xml.replace(/<w:r(?: [^>]*)?>((?:(?!<\/w:r>)[\s\S])*?)<\/w:r>/g, (run) => {
-    if (!run.includes(SIG)) return run;
+    if (!run.includes(mark)) return run;
     const rPr = (run.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [''])[0];
     const txt = (run.match(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/) || ['', ''])[1];
-    const parts = txt.split(SIG);
+    const parts = txt.split(mark);
     return parts.map((t, k) => `${t ? `<w:r>${rPr}<w:t xml:space="preserve">${t}</w:t></w:r>` : ''}${k < parts.length - 1 ? sigDrawing(rid, W, Hh) : ''}`).join('');
   });
 }
 // form = { index: valeur } pour les champs {{?…}} (absents → valeur par défaut)
-export async function fillDocx(buf, vals, sig = null, form = null) {
+// sig2 : signature de la personne qui a réalisé le contrôle ({{SIGNATURE_2}}), sinon celle du signataire
+export async function fillDocx(buf, vals, sig = null, form = null, sig2 = null) {
   const zip = await JSZip.loadAsync(buf);
-  vals = { ...vals, SIGNATURE: sig ? SIG : '' };
+  sig2 = sig2 || sig;
+  vals = { ...vals, SIGNATURE: sig ? SIG : '', SIGNATURE_2: sig2 ? SIG2 : '' };
   for (const name of Object.keys(zip.files).filter((n) => /^word\/(header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))) {
     const xml = await zip.file(name).async('string');
     // en-têtes / pieds : toute la partie d'un bloc (les zones de texte imbriquent des paragraphes)
@@ -222,29 +231,34 @@ export async function fillDocx(buf, vals, sig = null, form = null) {
     const off = keys.some((k, j) => { const { f, v } = fieldVal(k, n + j); return isDateField(f.label) && !v.trim(); });
     return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, lastVal = '', '') : track(fieldVal(k, n++))) : off && k.startsWith('SIGNATURE') ? '' : sigIf(k) ?? valueOf(k, vals))));
   });
-  if (sig && xml.includes(SIG)) {
-    const rid = 'rIdHsSig1'; sigRatio = pngRatio(sig);
-    zip.file('word/media/hs_signature.png', sig);
+  const sigs = [[sig, SIG, 'rIdHsSig1', 'hs_signature.png'], [sig2, SIG2, 'rIdHsSig2', 'hs_signature2.png']].filter(([png, mark]) => png && xml.includes(mark));
+  if (sigs.length) {
     const relsName = 'word/_rels/document.xml.rels'; let rels = await zip.file(relsName).async('string');
-    if (!rels.includes(rid)) rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/hs_signature.png"/></Relationships>`);
+    for (const [png, , rid, media] of sigs) {
+      zip.file(`word/media/${media}`, png);
+      if (!rels.includes(`"${rid}"`)) rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${media}"/></Relationships>`);
+    }
     zip.file(relsName, rels);
     let ct = await zip.file('[Content_Types].xml').async('string');
     if (!/Extension="png"/i.test(ct)) ct = ct.replace('<Default ', '<Default Extension="png" ContentType="image/png"/><Default ');
     zip.file('[Content_Types].xml', ct);
     for (const [pfx, uri] of [['wp', 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'], ['r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships']])
       if (!new RegExp(`xmlns:${pfx}=`).test(xml.slice(0, 3000))) xml = xml.replace('<w:document ', `<w:document xmlns:${pfx}="${uri}" `);
-    // Dans un tableau : hauteur de la ligne (sans l'agrandir), largeur limitée à la cellule. Ailleurs : 4 cm x 1,5 cm.
-    xml = xml.replace(/<w:tr[ >][\s\S]*?<\/w:tr>/g, (tr) => {
-      if (!tr.includes(SIG)) return tr;
-      const rowH = Number((tr.match(/<w:trHeight [^>]*w:val="(\d+)"/) || [])[1] || 454);
-      return tr.replace(/<w:tc[ >][\s\S]*?<\/w:tc>/g, (tc) => {
-        if (!tc.includes(SIG)) return tc;
-        const cellW = Number((tc.match(/<w:tcW [^>]*w:w="(\d+)"[^>]*w:type="dxa"/) || [])[1] || 1700);
-        const hh = Math.min(540000, Math.max(200000, rowH * 635 * 0.85)), w = cellW * 635 * 0.85;
-        return sigRuns(tc, rid, Math.round(w), hh);
+    for (const [png, mark, rid] of sigs) {
+      const ratio = pngRatio(png);
+      // Dans un tableau : hauteur de la ligne (sans l'agrandir), largeur limitée à la cellule. Ailleurs : 4 cm x 1,5 cm.
+      xml = xml.replace(/<w:tr[ >][\s\S]*?<\/w:tr>/g, (tr) => {
+        if (!tr.includes(mark)) return tr;
+        const rowH = Number((tr.match(/<w:trHeight [^>]*w:val="(\d+)"/) || [])[1] || 454);
+        return tr.replace(/<w:tc[ >][\s\S]*?<\/w:tc>/g, (tc) => {
+          if (!tc.includes(mark)) return tc;
+          const cellW = Number((tc.match(/<w:tcW [^>]*w:w="(\d+)"[^>]*w:type="dxa"/) || [])[1] || 1700);
+          const hh = Math.min(540000, Math.max(200000, rowH * 635 * 0.85)), w = cellW * 635 * 0.85;
+          return sigRuns(tc, rid, Math.round(w), hh, mark, ratio);
+        });
       });
-    });
-    xml = sigRuns(xml, rid, 1440000, 540000);
+      xml = sigRuns(xml, rid, 1440000, 540000, mark, ratio);
+    }
   }
   zip.file('word/document.xml', xml);
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
@@ -374,7 +388,7 @@ export async function fillFor(c, p, now = new Date(), signer = null, form = null
   const vals = placeholders(p, now), buf = fs.readFileSync(templatePath(c));
   if (signer) { vals.SIGNE_PAR = signer.name; vals.SIGNE_LE = fr(now); }
   if (c.file_type === 'pdf' && pdfForm(c)) return fillPdf(await fillPdfForm(buf, pdfForm(c), vals, form, signer?.png), vals, c.pdf_stamp, c.pdf_pos, null);
-  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png, form) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
+  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png, form, signer?.png2) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
 }
 // signer = { id, name, png } pour un document signé
 // form : valeurs des champs {{?…}} (si absent, celles déjà enregistrées pour la période sont reprises)
