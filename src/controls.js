@@ -18,7 +18,7 @@ if (!cols('control_runs').includes('done_on')) db.exec('ALTER TABLE control_runs
 if (!cols('control_runs').includes('scan_file')) db.exec('ALTER TABLE control_runs ADD COLUMN scan_file TEXT');
 for (const [c, d] of [['signed_at', 'TEXT'], ['signed_by', 'INTEGER'], ['signature', 'TEXT'], ['visa_at', 'TEXT'], ['visa_by', 'INTEGER'], ['reminded_at', 'TEXT'], ['form_values', 'TEXT']])
   if (!cols('control_runs').includes(c)) db.exec(`ALTER TABLE control_runs ADD COLUMN ${c} ${d}`);
-export const fieldDefaults = (fields, p) => { const v = placeholders(p); return fields.map((f) => ({ ...f, def: resolveDef(f.def, v) })); };
+export const fieldDefaults = (fields, p) => { const v = placeholders(p); return fields.map((f) => { const d = resolveDef(f.def, v); return { ...f, def: d.startsWith('@') ? '' : d, ...(d.startsWith('@') ? { auto: d === '@SIGNE_PAR' ? 'ton nom (signataire)' : 'automatique' } : {}) }; }); };
 export const PERIODICITIES = { weekly: 'Hebdomadaire', monthly: 'Mensuel', quarterly: 'Trimestriel', semester: 'Semestriel', yearly: 'Annuel' };
 const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const fr = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
@@ -83,6 +83,7 @@ export const PLACEHOLDER_HELP = [
   ['{{…_C}}', 'version courte jj/mm/aa de n\'importe quelle date, ex. {{VENDREDI_C}}'],
   ['{{MOIS}} {{MOIS_COURT}} {{MOIS_NUM}} {{ANNEE}} {{SEMAINE}} {{TRIMESTRE}}', 'éléments séparés (MOIS_COURT = « DÉC 26 »)'],
   ['{{SIGNATURE}} {{SIGNE_PAR}} {{SIGNE_LE}}', 'signature manuscrite électronique, nom et date (Word uniquement). Dans un tableau, la signature est réduite à la hauteur de la ligne'],
+  ['{{SIGNATURE_SI}}', 'signature seulement si le champ juste avant est rempli (ex. « {{?~Réparé le=}} {{SIGNATURE_SI}} »)'],
   ['{{?Libellé=défaut}}', 'champ rempli dans l\'app au moment de signer (Word). Choix : {{?État=Oui|Non}} (le 1er est le défaut). Défaut tiré de la période : {{?Date=@VENDREDI_C}}. Une ligne de tableau dont le champ « Date » est vide reste vierge (pas de signature)'],
 ];
 const DATE_BASE = new Set(['DATE', 'DEBUT', 'FIN', 'PREMIER_VENDREDI', ...JOURS, ...Array.from({ length: 31 }, (_, i) => `JOUR${i + 1}`)]);
@@ -93,10 +94,12 @@ const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').rep
 const xmlUnesc = (s) => String(s).replace(/&#x([0-9a-f]+);/gi, (m, x) => String.fromCodePoint(parseInt(x, 16))).replace(/&#(\d+);/g, (m, d) => String.fromCodePoint(Number(d))).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 const PH = /\{\{\s*([A-Z_0-9]+|\?[^{}]*?)\s*\}\}/g;
 // Champ à remplir : {{?Libellé=défaut}} ou {{?Libellé=Oui|Non}} ; défaut « @CLE » = valeur de la balise CLE pour la période
+// « ~ » devant le libellé : champ facultatif (pas d'alerte s'il reste vide)
 export function parseField(inner) {
   const m = inner.match(/^\?\s*([^=]*?)\s*=\s*([\s\S]*)$/) || ['', inner.replace(/^\?\s*/, ''), ''];
   const rest = m[2].trim(), options = rest.includes('|') ? rest.split('|').map((x) => x.trim()) : [];
-  return { label: m[1].trim() || 'Champ', options, def: options.length ? options[0] : rest };
+  let label = m[1].trim(); const optional = label.startsWith('~'); if (optional) label = label.slice(1).trim();
+  return { label: label || 'Champ', options, def: options.length ? options[0] : rest, ...(optional ? { optional: true } : {}) };
 }
 const resolveDef = (def, vals) => (def.startsWith('@') && vals[def.slice(1)] !== undefined ? vals[def.slice(1)] : def);
 const valueOf = (k, vals) => (k.startsWith('?') ? resolveDef(parseField(k).def, vals) : k in vals ? vals[k] : undefined);
@@ -203,12 +206,21 @@ export async function fillDocx(buf, vals, sig = null, form = null) {
   }
   // Corps : les champs sont numérotés dans l'ordre ; une ligne dont le champ « Date » est vide reste vierge.
   let n = 0; const tRe = /(<w:t(?: [^>]*)?>)([^<]*)(<\/w:t>)/g;
-  const fieldVal = (k, i) => { const f = parseField(k), v = form && form[i] !== undefined && form[i] !== null ? String(form[i]) : resolveDef(f.def, vals); return { f, v }; };
+  const fieldVal = (k, i) => {
+    const f = parseField(k); let v = form && form[i] !== undefined && form[i] !== null ? String(form[i]) : resolveDef(f.def, vals);
+    if (!v.trim() && f.def.startsWith('@')) v = resolveDef(f.def, vals) === f.def ? '' : resolveDef(f.def, vals); // vide = valeur automatique (ex. @SIGNE_PAR)
+    return { f, v };
+  };
+  // {{SIGNATURE_SI}} : signature seulement si le champ juste avant est rempli (ex. date de réparation) ;
+  // {{SIGNATURE_SI_MOI}} : seulement si le champ juste avant est le nom du signataire.
+  let lastVal = '';
+  const sigIf = (k) => (k === 'SIGNATURE_SI' ? (lastVal.trim() && vals.SIGNATURE ? vals.SIGNATURE : '') : k === 'SIGNATURE_SI_MOI' ? (vals.SIGNATURE && vals.SIGNE_PAR && lastVal.trim().toLowerCase() === String(vals.SIGNE_PAR).toLowerCase() ? vals.SIGNATURE : '') : undefined);
+  const track = (o) => { lastVal = o.v; return o.v; };
   let xml = (await zip.file('word/document.xml').async('string')).replace(BLOCKS, (blk) => {
-    if (!blk.startsWith('<w:tr')) return replaceInBlock(blk, tRe, (k) => (k.startsWith('?') ? fieldVal(k, n++).v : valueOf(k, vals)));
+    if (!blk.startsWith('<w:tr')) return replaceInBlock(blk, tRe, (k) => (k.startsWith('?') ? track(fieldVal(k, n++)) : sigIf(k) ?? valueOf(k, vals)));
     const keys = [...blk.matchAll(PARAS)].flatMap(([p]) => [...joinedText(p).matchAll(PH)].map((x) => x[1]).filter((k) => k.startsWith('?')));
     const off = keys.some((k, j) => { const { f, v } = fieldVal(k, n + j); return isDateField(f.label) && !v.trim(); });
-    return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, '') : fieldVal(k, n++).v) : off && k === 'SIGNATURE' ? '' : valueOf(k, vals))));
+    return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, lastVal = '', '') : track(fieldVal(k, n++))) : off && k.startsWith('SIGNATURE') ? '' : sigIf(k) ?? valueOf(k, vals))));
   });
   if (sig && xml.includes(SIG)) {
     const rid = 'rIdHsSig1'; sigRatio = pngRatio(sig);

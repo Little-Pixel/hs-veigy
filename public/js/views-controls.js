@@ -95,7 +95,7 @@ function buildForm(fields, val) {
       return h('select', { onchange }, opts.map((o) => h('option', { value: o, selected: o === v }, o || '—')));
     }
     if ((f.lines || 1) > 1) return h('textarea', { rows: Math.min(f.lines, 5), oninput: onchange, placeholder: f.def ? '' : 'à saisir' }, v);
-    return h('input', { value: v, placeholder: /^date\b/i.test(f.label) ? 'jj/mm/aa' : f.def ? '' : 'à saisir', onchange, oninput: onchange });
+    return h('input', { value: v, placeholder: f.auto || (/^date\b|le$/i.test(f.label) ? 'jj/mm/aa' : f.optional ? 'facultatif' : f.def ? '' : 'à saisir'), onchange, oninput: onchange });
   };
   for (const f of fields) inputs[f.i] = ctl(f, val(f));
   const cols = [...new Set(fields.filter((f) => f.table).map((f) => f.label))];
@@ -112,7 +112,7 @@ function buildForm(fields, val) {
       h('tr', { class: 'allrow' }, h('th', {}, 'Toutes les lignes'), cols.map((l) => h('th', {}, allCtl(l))))),
       h('tbody', {}, rows.map((r, k) => h('tr', {}, h('td', {}, h('b', {}, r.row || `Ligne ${k + 1}`)), cols.map((l) => h('td', {}, r.byLabel[l] ? inputs[r.byLabel[l].i] : '')))))));
   const values = () => Object.fromEntries(fields.map((f) => [f.i, inputs[f.i].value]));
-  const empties = () => { let n = 0; for (const r of rows) { const fs = Object.values(r.byLabel); if (fs.some((f) => /^date\b/i.test(f.label) && !inputs[f.i].value.trim())) continue; n += fs.filter((f) => !inputs[f.i].value.trim()).length; } return n + loose.filter((f) => !inputs[f.i].value.trim()).length; };
+  const empties = () => { let n = 0; for (const r of rows) { const fs = Object.values(r.byLabel); if (fs.some((f) => /^date\b/i.test(f.label) && !inputs[f.i].value.trim())) continue; n += fs.filter((f) => !f.optional && !f.auto && !inputs[f.i].value.trim()).length; } return n + loose.filter((f) => !f.optional && !f.auto && !inputs[f.i].value.trim()).length; };
   const el = h('div', {},
     loose.length ? h('div', { class: 'grid g2 floose' }, loose.map((f) => h('div', { class: (f.lines || 1) > 1 ? 'span2' : '' }, field(f.label, inputs[f.i])))) : null,
     grid, rows.length ? h('p', { class: 'muted small' }, 'Une ligne dont la date est vide reste vierge sur la feuille (pas de signature).') : null);
@@ -195,7 +195,7 @@ function upcomingCard(c) {
 export async function viewControl(id) {
   const list = await api('/api/controls'), c = list.find((x) => x.id === id);
   if (!c) return h('p', { class: 'empty' }, 'Contrôle introuvable.');
-  const st = ctlStatus(c), today = new Date().toISOString().slice(0, 10);
+  const st = ctlStatus(c), today = new Date().toISOString().slice(0, 10), recent = new Date(Date.now() - 92 * 864e5).toISOString().slice(0, 10);
   const upload = h('input', { type: 'file', accept: '.docx,.xlsx,.pdf', style: { display: 'none' }, onchange: async () => {
     const f = upload.files[0]; if (!f) return;
     const fd = new FormData(); fd.append('file', f);
@@ -218,7 +218,7 @@ export async function viewControl(id) {
         : h('span', { class: `chip ${late ? 'red' : 'amber'}` }, late ? 'non complété' : 'à compléter')),
       h('td', { style: { whiteSpace: 'normal', maxWidth: '260px' }, class: 'small' }, r.comment || ''),
       h('td', {}, isAdmin() ? h('div', { class: 'row' },
-        c.form_fields && !r.completed_at && r.end_day >= today ? h('button', { class: 'btn small', onclick: () => openFill(c, [{ key: r.period, label: r.period, start: r.start_day }]) }, r.signed_at ? '✎ Corriger' : '✎ Remplir') : null,
+        c.form_fields && !r.completed_at && (r.end_day >= today || (r.signed_at && r.end_day >= recent)) ? h('button', { class: 'btn small', onclick: () => openFill(c, [{ key: r.period, label: r.period, start: r.start_day }]) }, r.signed_at ? '✎ Corriger' : '✎ Remplir') : null,
         !r.completed_at && r.generated_at ? h('button', { class: 'btn small primary', onclick: () => completeRun(r) }, '✓ Fait') : null,
         r.completed_at ? h('button', { class: 'btn small', onclick: () => completeRun(r) }, 'Modifier') : null,
         r.completed_at ? h('button', { class: 'btn small ghost', onclick: async () => { await api(`/api/runs/${r.id}/uncomplete`, { method: 'POST', body: {} }); emit('refresh'); } }, 'Rouvrir') : null,
