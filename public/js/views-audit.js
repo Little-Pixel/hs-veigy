@@ -5,6 +5,13 @@ const dot = (s) => h('span', { class: `dot ${s === 'na' || s === 'visite' ? 'gra
 const short = (l) => l.split(/ \(| — | \+ |, /)[0].replace(/^(Rapport|Attestation|Résultats|Dossiers?) (de |d'|du |des )?/i, '').replace(/^./, (c) => c.toUpperCase());
 const freqTxt = (m) => (!m ? 'sans échéance' : m === 1 ? 'mensuel' : m === 3 ? 'trimestriel' : m === 6 ? 'semestriel' : m === 12 ? 'annuel' : `tous les ${m} mois`);
 let filter = 'todo', search = '';
+// Langue d'affichage des points : anglais (texte officiel) + français, ou l'un des deux
+let lang = (() => { try { return localStorage.getItem('hs_audit_lang') || 'both'; } catch { return 'both'; } })();
+const setLang = (l) => { lang = l; try { localStorage.setItem('hs_audit_lang', l); } catch { /* navigation privée */ } emit('refresh'); };
+const en = (p) => p.text.replace(/^((BC|IF)\b\s*)+(-\s*)?/, '');
+const isIF = (p) => /^(BC\s+)?IF\b/.test(p.text);
+const titleOf = (p) => (lang === 'fr' ? [h('b', {}, p.fr)] : lang === 'en' ? [h('b', {}, en(p))] : [h('b', {}, en(p)), h('div', { class: 'frtr' }, `🇫🇷 ${p.fr}`)]);
+const langBar = () => h('div', { class: 'seg' }, [['both', 'EN + FR'], ['en', 'EN'], ['fr', 'FR']].map(([k, l]) => h('button', { class: `btn small ${lang === k ? 'primary' : ''}`, onclick: () => setLang(k) }, l)));
 
 async function importCatalog() {
   const inp = h('input', { type: 'file', accept: '.json,application/json' });
@@ -87,7 +94,7 @@ async function pointModal(id) {
   const sec = (title, items) => (items.length ? [h('div', { class: 'section' }, title), h('div', { class: 'list' }, items)] : []);
   const body = h('div', {},
     h('p', { style: { marginTop: 0 } }, p.bc ? chip('red', 'BC — point critique') : null, ' ', chip(p.status === 'na' ? 'gray' : p.status === 'visite' ? 'gray' : p.status, ST[p.status]), ' ', h('span', { class: 'muted small' }, `${p.section} › ${p.sub} · n° ${p.n}`)),
-    h('details', {}, h('summary', { class: 'muted small' }, 'Texte de l\'audit (anglais)'), h('p', { class: 'small' }, p.text)),
+    h('div', { class: 'bil' }, h('div', {}, h('small', { class: 'muted' }, '🇬🇧 Texte de l\'audit'), h('p', {}, en(p))), h('div', {}, h('small', { class: 'muted' }, '🇫🇷 En français (résumé)'), h('p', {}, p.fr))),
     p.kind !== 'doc' ? h('p', { class: 'muted' }, 'Constat fait le jour de la visite du club : rien à classer dans l\'app pour ce point.') : null,
     ...(p.kind === 'doc' ? [
       ...sec('Justificatifs', p.comp.docs.map((c) => h('div', { class: 'li click', onclick: () => { close(); docModal(c.key, reopen); } }, dot(c.status), h('div', { class: 'grow' }, h('b', {}, c.label), h('small', {}, c.text)), h('span', { class: 'muted' }, '›')))),
@@ -108,7 +115,7 @@ async function pointModal(id) {
       return h('div', {}, h('div', { class: 'section' }, 'Pour ce point'), h('label', { class: 'check' }, na, ' Non applicable au club'), note,
         h('div', { style: { marginTop: '6px' } }, h('button', { class: 'btn small', onclick: async () => { await api('/api/audit/point', { method: 'POST', body: { point_id: p.id, na: na.checked, note: note.value } }); toast('Enregistré', 'good'); close(); reopen(); } }, 'Enregistrer')));
     })() : (p.note ? h('p', { class: 'muted' }, p.note) : null));
-  return modal(p.fr, body, [{ label: 'Fermer' }], { wide: true, focus: false });
+  return modal(`Point ${p.n}${p.bc ? ' · BC' : ''}${isIF(p) ? ' · IF' : ''}`, body, [{ label: 'Fermer' }], { wide: true, focus: false });
 }
 
 export async function viewAudit(tab = 'points') {
@@ -138,8 +145,8 @@ export async function viewAudit(tab = 'points') {
   }
   if (tab === 'visite') {
     const groups = {}; for (const p of st.points.filter((x) => x.kind !== 'doc')) (groups[p.sub] ||= []).push(p);
-    return h('div', {}, head, h('p', { class: 'muted' }, 'Points constatés le jour de la visite : ils ne dépendent pas de documents. La liste est aussi dans le dossier Excel (onglet « Liste de visite ») pour faire le tour du club.'),
-      Object.entries(groups).map(([g, list]) => h('div', { class: 'card' }, h('h3', {}, g), h('div', { class: 'list' }, list.map((p) => h('div', { class: 'li click', onclick: () => pointModal(p.id) }, h('span', { class: 'muted small num' }, p.n), h('div', { class: 'grow' }, h('b', {}, p.fr)), p.bc ? chip('red', 'BC') : null, p.na ? chip('gray', 'N/A') : null))))));
+    return h('div', {}, head, h('div', { class: 'filters' }, langBar()), h('p', { class: 'muted' }, 'Points constatés le jour de la visite : ils ne dépendent pas de documents. La liste est aussi dans le dossier Excel (onglet « Liste de visite ») pour faire le tour du club.'),
+      Object.entries(groups).map(([g, list]) => h('div', { class: 'card' }, h('h3', {}, g), h('div', { class: 'list' }, list.map((p) => h('div', { class: 'li click apt', onclick: () => pointModal(p.id) }, h('span', { class: 'muted small num' }, p.n), h('div', { class: 'grow' }, ...titleOf(p)), p.bc ? chip('red', 'BC') : null, p.na ? chip('gray', 'N/A') : null))))));
   }
   const q = h('input', { type: 'search', placeholder: 'Rechercher un point…', value: search, oninput: () => { search = q.value; draw(); } });
   const fbtn = (k, l) => h('button', { class: `btn small ${filter === k ? 'primary' : ''}`, onclick: () => { filter = k; emit('refresh'); } }, l);
@@ -158,9 +165,9 @@ export async function viewAudit(tab = 'points') {
     const groups = {}; for (const p of pts) (groups[p.sub] ||= []).push(p);
     listBox.replaceChildren(...(pts.length ? Object.entries(groups).map(([g, list]) => h('div', { class: 'card' }, h('h3', {}, g),
       h('div', { class: 'list' }, list.map((p) => h('div', { class: 'li click apt', onclick: () => pointModal(p.id) }, dot(p.status),
-        h('div', { class: 'grow' }, h('b', {}, h('span', { class: 'muted num' }, `${p.n}. `), p.fr, p.bc ? h('span', { class: 'chip red', style: { marginLeft: '6px' } }, 'BC') : null),
+        h('div', { class: 'grow' }, h('div', { class: 'ptitle' }, h('span', { class: 'muted num' }, `${p.n}.`), h('div', {}, ...titleOf(p)), p.bc ? h('span', { class: 'chip red' }, 'BC') : null, isIF(p) ? h('span', { class: 'chip red' }, 'IF') : null),
           h('div', { class: 'chips' }, p.status === 'na' ? chip('gray', 'N/A') : compChips(p)))))))) : [h('p', { class: 'empty' }, filter === 'todo' ? 'Rien à traiter : tous les points documentaires sont prêts.' : 'Aucun point.')]));
   }
   draw();
-  return h('div', {}, head, h('div', { class: 'filters' }, fbtn('todo', `À traiter (${s.red + s.amber + s.gray})`), fbtn('bc', 'Points BC'), fbtn('all', `Tous (${s.total + st.points.filter((p) => p.kind === 'doc' && p.status === 'na').length})`), q), listBox);
+  return h('div', {}, head, h('div', { class: 'filters' }, fbtn('todo', `À traiter (${s.red + s.amber + s.gray})`), fbtn('bc', 'Points BC'), fbtn('all', `Tous (${s.total + st.points.filter((p) => p.kind === 'doc' && p.status === 'na').length})`), q, langBar()), listBox);
 }

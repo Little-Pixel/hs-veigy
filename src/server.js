@@ -353,13 +353,23 @@ app.post('/api/controls/import-pack', { preHandler: admin }, async (req) => {
     if (ex?.signed_at || ex?.completed_at) { records.push({ control: c.name, period: p.label, skipped: 'déjà renseigné' }); continue; }
     const values = formValues(rec.values);
     if (values) await CT.generate(c, p, { mail: false, userId: req.user.id, form: values }); else CT.runFor(c, p);
+    // brouillon : valeurs préremplies pour la période, à vérifier puis signer dans l'app (rien n'est marqué fait)
+    if (rec.draft) { records.push({ control: c.name, period: p.label, draft: true }); continue; }
     const scan = rec.scan && zip.file(rec.scan);
     const ext = scan ? path.extname(rec.scan).toLowerCase().replace('.jpeg', '.jpg') : null;
     const r = runById(db.prepare('SELECT id FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key).id);
     await completeRun(r, { upload: scan ? { ext, buf: await scan.async('nodebuffer') } : null, visa: null, comment: str(rec.comment, 1000), doneOn, merge: true, user: req.user });
+    if (!scan && r.file) db.prepare('UPDATE control_runs SET completed_file = file, completed_name = ? WHERE id = ? AND completed_file IS NULL').run(`${c.name}_${p.key}${path.extname(r.file)}`, r.id);
     records.push({ control: c.name, period: p.label });
   }
-  audit(req.user.id, 'pack de contrôles importé', { n: out.length, records: records.length }); return { ok: true, controls: out, records };
+  // Points d'audit non applicables (sans écraser un choix déjà fait dans l'app)
+  let auditSet = 0;
+  for (const a of man.audit_points || []) {
+    if (!AU.catalog()?.points.some((p) => p.id === a.point_id)) continue;
+    if (db.prepare('SELECT 1 FROM audit_point WHERE point_id = ?').get(a.point_id)) continue;
+    AU.setPoint(a.point_id, !!a.na, str(a.note, 1000), req.user.id); auditSet++;
+  }
+  audit(req.user.id, 'pack de contrôles importé', { n: out.length, records: records.length, audit: auditSet }); return { ok: true, controls: out, records, audit_points: auditSet };
 });
 app.get('/api/controls/:id/template', { preHandler: viewer }, async (req, reply) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id);

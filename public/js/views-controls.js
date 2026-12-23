@@ -47,7 +47,7 @@ async function importPack() {
       const fd = new FormData(); fd.append('file', file.files[0]);
       const r = await api('/api/controls/import-pack', { method: 'POST', form: fd });
       const rec = r.records || [], bad = rec.filter((x) => x.error || x.skipped);
-      toast([r.controls.length ? `${r.controls.length} contrôle(s) importé(s)` : '', rec.length ? `${rec.length - bad.length} relevé(s) passé(s) ajouté(s)` : '', ...bad.map((x) => `${x.control} ${x.period || ''} : ${x.error || x.skipped}`)].filter(Boolean).join(' · '), bad.length ? 'bad' : 'good'); emit('refresh');
+      toast([r.controls.length ? `${r.controls.length} contrôle(s) importé(s)` : '', rec.filter((x) => !x.draft && !x.error && !x.skipped).length ? `${rec.filter((x) => !x.draft && !x.error && !x.skipped).length} relevé(s) passé(s) ajouté(s)` : '', rec.some((x) => x.draft) ? `${rec.filter((x) => x.draft).length} feuille(s) préremplie(s) à signer` : '', r.audit_points ? `${r.audit_points} point(s) d'audit mis à jour` : '', ...bad.map((x) => `${x.control} ${x.period || ''} : ${x.error || x.skipped}`)].filter(Boolean).join(' · '), bad.length ? 'bad' : 'good'); emit('refresh');
     } }]);
 }
 export async function viewControls() {
