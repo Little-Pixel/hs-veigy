@@ -87,7 +87,7 @@ async function completeRun(r) {
 }
 
 // Formulaire des champs {{?…}} (Word) ou des champs d'un PDF. val(f) = valeur initiale.
-function buildForm(fields, val) {
+function buildForm(fields, val, opts = {}) {
   const inputs = {};
   const ctl = (f, v, onchange) => {
     if (f.options.length) {
@@ -101,16 +101,17 @@ function buildForm(fields, val) {
   const cols = [...new Set(fields.filter((f) => f.table).map((f) => f.label))];
   const rows = []; for (const f of fields.filter((x) => x.table)) { let r = rows.at(-1); if (!r || r.row !== f.row || r.byLabel[f.label]) rows.push(r = { row: f.row, byLabel: {} }); r.byLabel[f.label] = f; }
   const loose = fields.filter((f) => !f.table);
+  const rowNote = (r) => { const f = Object.values(r.byLabel)[0], t = opts.rowNote && f ? opts.rowNote(f.rk) : ''; return t ? h('div', { class: 'small', style: { color: 'var(--green-fg, #2f6b4f)' } }, t) : null; };
   // « Toutes les lignes » : applique une valeur à toute la colonne
   const allCtl = (label) => { const f = fields.find((x) => x.table && x.label === label); const el = ctl({ ...f, options: f.options.length ? ['', ...f.options] : [] }, '', () => {
     if (el.value === '' && f.options.length) return;
     rows.forEach((r) => { const g = r.byLabel[label]; if (g) inputs[g.i].value = el.value; }); }); el.classList.add('all'); if (!f.options.length) el.placeholder = 'toutes les lignes'; return el; };
   const grid = !rows.length ? null : isPhone()
     ? h('div', { class: 'fcards' }, h('div', { class: 'fcard all' }, h('b', {}, 'Toutes les lignes'), cols.map((l) => h('label', { class: 'fl' }, h('span', {}, l), allCtl(l)))),
-      rows.map((r, k) => h('div', { class: 'fcard' }, h('b', {}, r.row || `Ligne ${k + 1}`), cols.map((l) => (r.byLabel[l] ? h('label', { class: 'fl' }, h('span', {}, l), inputs[r.byLabel[l].i]) : null)))))
+      rows.map((r, k) => h('div', { class: 'fcard' }, h('b', {}, r.row || `Ligne ${k + 1}`, rowNote(r)), cols.map((l) => (r.byLabel[l] ? h('label', { class: 'fl' }, h('span', {}, l), inputs[r.byLabel[l].i]) : null)))))
     : h('div', { class: 'table-wrap ftable' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, ''), cols.map((l) => h('th', {}, l))),
       h('tr', { class: 'allrow' }, h('th', {}, 'Toutes les lignes'), cols.map((l) => h('th', {}, allCtl(l))))),
-      h('tbody', {}, rows.map((r, k) => h('tr', {}, h('td', {}, h('b', {}, r.row || `Ligne ${k + 1}`)), cols.map((l) => h('td', {}, r.byLabel[l] ? inputs[r.byLabel[l].i] : '')))))));
+      h('tbody', {}, rows.map((r, k) => h('tr', {}, h('td', {}, h('b', {}, r.row || `Ligne ${k + 1}`), rowNote(r)), cols.map((l) => h('td', {}, r.byLabel[l] ? inputs[r.byLabel[l].i] : '')))))));
   const values = () => Object.fromEntries(fields.map((f) => [f.i, inputs[f.i].value]));
   const empties = () => { let n = 0; for (const r of rows) { const fs = Object.values(r.byLabel); if (fs.some((f) => /^date\b/i.test(f.label) && !inputs[f.i].value.trim())) continue; n += fs.filter((f) => !f.optional && !f.auto && !inputs[f.i].value.trim()).length; } return n + loose.filter((f) => !f.optional && !f.auto && !inputs[f.i].value.trim()).length; };
   const el = h('div', {},
@@ -122,14 +123,18 @@ function buildForm(fields, val) {
 async function openFill(c, sel) {
   const spec = await api(`/api/controls/${c.id}/form?date=${sel[0].start}`);
   const one = sel.length === 1, fields = spec.fields;
-  const form = buildForm(fields, (f) => (one && spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : f.def));
+  if (spec.sign_rows && !one) { toast('Feuille signée ligne par ligne : une période à la fois', 'bad'); return; }
+  const rs = spec.row_sigs || {};
+  const form = buildForm(fields, (f) => (one && spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : f.def),
+    { rowNote: (rk) => (rs[rk] ? `✍ signée le ${fmtDate(rs[rk].at)}${rs[rk].name ? ` · ${rs[rk].name}` : ''}` : '') });
   const pad = sigPad(); let warned = false;
   // 2e signature : personne qui a réalisé le contrôle (souvent la même que le signataire)
   const pad2 = spec.sig2 ? sigPad() : null, same = h('input', { type: 'checkbox', checked: true });
   const box2 = pad2 ? h('div', { style: { display: 'none' } }, h('p', { class: 'muted small' }, 'À faire signer par la personne qui a réalisé le contrôle (nom saisi plus haut).'), pad2.el) : null;
   if (pad2) same.addEventListener('change', () => { box2.style.display = same.checked ? 'none' : ''; });
   const body = h('div', {},
-    h('p', { class: 'muted', style: { marginTop: 0 } }, one ? `${spec.period.label}${spec.signed_at ? ' — déjà signé : une nouvelle signature remplace le document.' : ''}` : `${sel.length} périodes (${sel.map((u) => u.key).join(', ')}) : les mêmes valeurs seront utilisées pour chacune.`),
+    spec.sign_rows ? h('p', { class: 'note' }, `${spec.period.label} — signature ligne par ligne : saisis la date du test sur la ligne du déclencheur testé, puis signe. Seules les lignes nouvelles ou modifiées reçoivent ta signature ; une ligne se signe le jour du test (pas de date future). ${Object.keys(rs).length} ligne(s) déjà signée(s).`)
+      : h('p', { class: 'muted', style: { marginTop: 0 } }, one ? `${spec.period.label}${spec.signed_at ? ' — déjà signé : une nouvelle signature remplace le document.' : ''}` : `${sel.length} périodes (${sel.map((u) => u.key).join(', ')}) : les mêmes valeurs seront utilisées pour chacune.`),
     form.el,
     pad2 ? h('div', {}, h('div', { class: 'section' }, 'Signature de la personne qui a réalisé le contrôle'), h('label', { class: 'check' }, same, ' C\'est moi (ma signature est utilisée deux fois)'), box2) : null,
     h('div', { class: 'section' }, pad2 ? 'Ma signature (HSO / validation)' : 'Signature'), pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`));
@@ -138,11 +143,11 @@ async function openFill(c, sel) {
     if (pad2 && !same.checked && pad2.isEmpty()) { toast('Il manque la signature de la personne qui a réalisé le contrôle', 'bad'); return false; }
     const n = form.empties(); if (n && !warned) { warned = true; toast(`${n} champ(s) vide(s) — clique encore sur Signer pour signer quand même`, 'bad'); return false; }
     const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: pad.toDataURL(), values: form.values(), ...(pad2 && !same.checked ? { signature2: pad2.toDataURL() } : {}) } });
-    const err = r.res.filter((x) => x.error); toast(err.length ? err[0].error : `${r.res.length} document(s) signé(s)${r.res.some((x) => x.sent) ? ', envoi en cours' : ''}`, err.length ? 'bad' : 'good');
+    const err = r.res.filter((x) => x.error); toast(err.length ? err[0].error : spec.sign_rows ? `${r.res[0].rows} ligne(s) signée(s) — feuille mise à jour (✉ pour l'envoyer)` : `${r.res.length} document(s) signé(s)${r.res.some((x) => x.sent) ? ', envoi en cours' : ''}`, err.length ? 'bad' : 'good');
     emit('refresh'); return true;
   };
   const actions = [{ label: 'Annuler' }];
-  if (one && !spec.signed_at) actions.push({ label: 'Enregistrer sans signer', onclick: async () => { await api(`/api/controls/${c.id}/draft`, { method: 'POST', body: { date: sel[0].start, values: form.values() } }); toast('Valeurs enregistrées', 'good'); emit('refresh'); return true; } });
+  if (one && !spec.signed_at && !spec.sign_rows) actions.push({ label: 'Enregistrer sans signer', onclick: async () => { await api(`/api/controls/${c.id}/draft`, { method: 'POST', body: { date: sel[0].start, values: form.values() } }); toast('Valeurs enregistrées', 'good'); emit('refresh'); return true; } });
   actions.push({ label: '✍ Signer', class: 'primary', onclick: sign });
   return modal(`${c.name}`, body, actions, { wide: true, focus: false });
 }
@@ -219,7 +224,7 @@ export async function viewControl(id) {
       h('td', {}, r.generated_at ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/file`); } }, `⬇ ${fmtDateTime(r.generated_at)}`) : '—'),
       h('td', {}, r.signed_at ? h('span', { class: 'chip green', title: `Signé le ${fmtDateTime(r.signed_at)}` }, `✍ ${r.signed_initials || ''}`) : c.sign_required && r.generated_at ? h('span', { class: 'chip amber' }, 'à signer') : '—'),
       h('td', {}, r.mailed_at ? h('span', { class: 'chip green' }, `envoyé ${fmtDateTime(r.mailed_at)}`) : r.mail_error ? h('span', { class: 'chip red', title: r.mail_error }, 'échec envoi') : h('span', { class: 'chip gray' }, 'non envoyé')),
-      h('td', {}, r.done_app ? h('span', { class: 'chip green', title: 'Feuille remplie et signée dans l\'app' }, `fait dans l'app ${fmtDate(r.signed_at)}${r.signed_initials ? ` · ${r.signed_initials}` : ''}`) : r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.done_on || r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}${r.visa_at ? ' · visa ✍' : ''}`),
+      h('td', {}, !r.done_at && r.rows_signed ? h('span', { class: 'chip amber' }, `en cours · ${r.rows_signed} test(s) signé(s)`) : r.done_app ? h('span', { class: 'chip green', title: 'Feuille remplie et signée dans l\'app' }, `fait dans l'app ${fmtDate(r.signed_at)}${r.signed_initials ? ` · ${r.signed_initials}` : ''}`) : r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.done_on || r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}${r.visa_at ? ' · visa ✍' : ''}`),
         r.completed_file ? h('a', { class: 'lnk', href: '#', title: 'Document complété', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/completed`); } }, ' 📎') : null]
         : h('span', { class: `chip ${late ? 'red' : 'amber'}` }, late ? 'non complété' : 'à compléter')),
       h('td', { style: { whiteSpace: 'normal', maxWidth: '260px' }, class: 'small' }, r.comment || ''),

@@ -16,6 +16,8 @@ if (!cols('controls').includes('form_fields')) db.exec('ALTER TABLE controls ADD
 if (!cols('controls').includes('pdf_form')) db.exec('ALTER TABLE controls ADD COLUMN pdf_form TEXT');
 if (!cols('control_runs').includes('done_on')) db.exec('ALTER TABLE control_runs ADD COLUMN done_on TEXT');
 if (!cols('control_runs').includes('scan_file')) db.exec('ALTER TABLE control_runs ADD COLUMN scan_file TEXT');
+if (!cols('control_runs').includes('row_sigs')) db.exec('ALTER TABLE control_runs ADD COLUMN row_sigs TEXT');
+if (!cols('controls').includes('sign_rows')) db.exec('ALTER TABLE controls ADD COLUMN sign_rows INTEGER NOT NULL DEFAULT 0');
 for (const [c, d] of [['signed_at', 'TEXT'], ['signed_by', 'INTEGER'], ['signature', 'TEXT'], ['visa_at', 'TEXT'], ['visa_by', 'INTEGER'], ['reminded_at', 'TEXT'], ['form_values', 'TEXT']])
   if (!cols('control_runs').includes(c)) db.exec(`ALTER TABLE control_runs ADD COLUMN ${c} ${d}`);
 export const fieldDefaults = (fields, p) => { const v = placeholders(p); return fields.map((f) => { const d = resolveDef(f.def, v); return { ...f, def: d.startsWith('@') ? '' : d, ...(d.startsWith('@') ? { auto: d === '@SIGNE_PAR' ? 'ton nom (signataire)' : 'automatique' } : {}) }; }); };
@@ -148,8 +150,9 @@ export function scanFields(xml) {
     const isRow = blk.startsWith('<w:tr');
     let row = '';
     if (isRow) row = [...blk.matchAll(/<w:tc[ >][\s\S]*?<\/w:tc>/g)].map(([tc]) => joinedText(tc).replace(PH, '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · ');
+    const rk = out.length; // clé de ligne : index du 1er champ de la ligne
     for (const [p] of isRow ? blk.matchAll(PARAS) : [[blk]])
-      for (const mm of joinedText(p).matchAll(PH)) if (mm[1].startsWith('?')) out.push({ i: out.length, ...parseField(mm[1]), row, table: isRow });
+      for (const mm of joinedText(p).matchAll(PH)) if (mm[1].startsWith('?')) out.push({ i: out.length, ...parseField(mm[1]), row, table: isRow, ...(isRow ? { rk } : {}) });
   }
   return out;
 }
@@ -204,9 +207,15 @@ function sigRuns(xml, rid, W, Hh, mark = SIG, ratio = sigRatio) {
 }
 // form = { index: valeur } pour les champs {{?…}} (absents → valeur par défaut)
 // sig2 : signature de la personne qui a réalisé le contrôle ({{SIGNATURE_2}}), sinon celle du signataire
-export async function fillDocx(buf, vals, sig = null, form = null, sig2 = null) {
+// rowSigs : { clé de ligne (index du 1er champ de la ligne) : PNG } → signature propre à chaque ligne (feuilles signées semaine après semaine)
+export async function fillDocx(buf, vals, sig = null, form = null, sig2 = null, rowSigs = null) {
   const zip = await JSZip.loadAsync(buf);
   sig2 = sig2 || sig;
+  const rowPngs = [], rowMark = new Map();
+  if (rowSigs) for (const [k, png] of Object.entries(rowSigs)) {
+    let j = rowPngs.findIndex((b) => b.equals(png)); if (j < 0) { rowPngs.push(png); j = rowPngs.length - 1; }
+    rowMark.set(Number(k), `\u00a7SIGR${j}\u00a7`);
+  }
   vals = { ...vals, SIGNATURE: sig ? SIG : '', SIGNATURE_2: sig2 ? SIG2 : '' };
   for (const name of Object.keys(zip.files).filter((n) => /^word\/(header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n))) {
     const xml = await zip.file(name).async('string');
@@ -229,9 +238,10 @@ export async function fillDocx(buf, vals, sig = null, form = null, sig2 = null) 
     if (!blk.startsWith('<w:tr')) return replaceInBlock(blk, tRe, (k) => (k.startsWith('?') ? track(fieldVal(k, n++)) : sigIf(k) ?? valueOf(k, vals)));
     const keys = [...blk.matchAll(PARAS)].flatMap(([p]) => [...joinedText(p).matchAll(PH)].map((x) => x[1]).filter((k) => k.startsWith('?')));
     const off = keys.some((k, j) => { const { f, v } = fieldVal(k, n + j); return isDateField(f.label) && !v.trim(); });
-    return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, lastVal = '', '') : track(fieldVal(k, n++))) : off && k.startsWith('SIGNATURE') ? '' : sigIf(k) ?? valueOf(k, vals))));
+    const rowKey = n, rowSig = rowSigs && keys.length ? rowMark.get(rowKey) || '' : null;
+    return blk.replace(PARAS, (p) => replaceInBlock(p, tRe, (k) => (k.startsWith('?') ? (off ? (n++, lastVal = '', '') : track(fieldVal(k, n++))) : off && k.startsWith('SIGNATURE') ? '' : k === 'SIGNATURE' && rowSig !== null ? rowSig : sigIf(k) ?? valueOf(k, vals))));
   });
-  const sigs = [[sig, SIG, 'rIdHsSig1', 'hs_signature.png'], [sig2, SIG2, 'rIdHsSig2', 'hs_signature2.png']].filter(([png, mark]) => png && xml.includes(mark));
+  const sigs = [[sig, SIG, 'rIdHsSig1', 'hs_signature.png'], [sig2, SIG2, 'rIdHsSig2', 'hs_signature2.png'], ...rowPngs.map((png, j) => [png, `\u00a7SIGR${j}\u00a7`, `rIdHsSigR${j}`, `hs_signature_r${j}.png`])].filter(([png, mark]) => png && xml.includes(mark));
   if (sigs.length) {
     const relsName = 'word/_rels/document.xml.rels'; let rels = await zip.file(relsName).async('string');
     for (const [png, , rid, media] of sigs) {
@@ -384,11 +394,11 @@ export function runFor(c, p) {
   }
   return r;
 }
-export async function fillFor(c, p, now = new Date(), signer = null, form = null) {
+export async function fillFor(c, p, now = new Date(), signer = null, form = null, rowSigs = null) {
   const vals = placeholders(p, now), buf = fs.readFileSync(templatePath(c));
   if (signer) { vals.SIGNE_PAR = signer.name; vals.SIGNE_LE = fr(now); }
   if (c.file_type === 'pdf' && pdfForm(c)) return fillPdf(await fillPdfForm(buf, pdfForm(c), vals, form, signer?.png), vals, c.pdf_stamp, c.pdf_pos, null);
-  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png, form, signer?.png2) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
+  return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png, form, signer?.png2, rowSigs) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
 }
 // signer = { id, name, png } pour un document signé
 // form : valeurs des champs {{?…}} (si absent, celles déjà enregistrées pour la période sont reprises)
@@ -397,7 +407,14 @@ export async function generate(c, p, { mail = true, now = new Date(), userId = n
   if (!c.file_type || !fs.existsSync(templatePath(c))) throw new Error('Aucun modèle déposé pour ce contrôle.');
   if (form === undefined) form = run.form_values ? JSON.parse(run.form_values) : null;
   else db.prepare('UPDATE control_runs SET form_values = ? WHERE id = ?').run(form ? JSON.stringify(form) : null, run.id);
-  const out = await fillFor(c, p, now, signer, form);
+  // signature ligne par ligne : chaque ligne garde la signature apposée quand elle a été saisie
+  let rowSigs = null;
+  if (c.sign_rows) {
+    rowSigs = {};
+    const rs = db.prepare('SELECT row_sigs FROM control_runs WHERE id = ?').get(run.id).row_sigs;
+    for (const [k, v] of Object.entries(rs ? JSON.parse(rs) : {})) { const f = path.join(ARCHIVE_DIR, v.file); if (fs.existsSync(f)) rowSigs[k] = fs.readFileSync(f); }
+  }
+  const out = await fillFor(c, p, now, c.sign_rows ? (signer ? { ...signer, png: null, png2: null } : null) : signer, form, rowSigs);
   const dir = path.join(ARCHIVE_DIR, String(c.id)); fs.mkdirSync(dir, { recursive: true });
   const fname = `${safe(c.name)}_${p.key}.${c.file_type}`, file = path.join(dir, fname);
   fs.writeFileSync(file, out);
@@ -462,7 +479,11 @@ export function controlsState(now = new Date()) {
     const cur = periodOf(c.periodicity, now), tgt = targetPeriod(c, now);
     // Une feuille remplie et signée dans l'app (champs à remplir) vaut contrôle fait, même sans scan papier
     const runs = db.prepare('SELECT r.*, u.initials completed_initials, s.initials signed_initials, v.initials visa_initials FROM control_runs r LEFT JOIN users u ON u.id = r.completed_by LEFT JOIN users s ON s.id = r.signed_by LEFT JOIN users v ON v.id = r.visa_by WHERE r.control_id = ? ORDER BY start_day DESC LIMIT 24').all(c.id)
-      .map((r) => ({ ...r, done_at: r.completed_at || (c.form_fields && r.signed_at ? r.signed_at : null), done_app: !r.completed_at && !!(c.form_fields && r.signed_at) }));
+      .map((r) => {
+        const rows = c.sign_rows && r.row_sigs ? Object.keys(JSON.parse(r.row_sigs)).length : 0;
+        const filled = c.form_fields && r.signed_at && (!c.sign_rows || r.end_day < today);
+        return { ...r, rows_signed: rows, done_at: r.completed_at || (filled ? r.signed_at : null), done_app: !r.completed_at && !!filled };
+      });
     const current = runs.find((r) => r.period === cur.key) || null;
     const overdue = runs.filter((r) => r.end_day < today && !r.done_at && r.generated_at).map((r) => r.period);
     const prepAt = (p) => { const a = addDays(p.start, -(c.offset_days || 0)); a.setHours(c.gen_hour ?? 6, 0, 0, 0); return a; };

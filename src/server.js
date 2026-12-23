@@ -329,7 +329,7 @@ app.post('/api/controls/import-pack', { preHandler: admin }, async (req) => {
     const ex = db.prepare('SELECT * FROM controls WHERE name = ?').get(v.name);
     const id = ex ? ex.id : db.prepare('INSERT INTO controls (name, category, periodicity, offset_days, gen_hour, recipients, instructions, pdf_stamp, pdf_pos, active, sort, sign_required) VALUES (@name,@category,@periodicity,@offset_days,@gen_hour,@recipients,@instructions,@pdf_stamp,@pdf_pos,@active,@sort,@sign_required)').run(v).lastInsertRowid;
     if (ex) db.prepare('UPDATE controls SET category=@category, periodicity=@periodicity, offset_days=@offset_days, gen_hour=@gen_hour, instructions=@instructions, sign_required=@sign_required, sort=@sort, pdf_stamp=@pdf_stamp, pdf_pos=@pdf_pos WHERE id=@id').run({ ...v, id });
-    db.prepare('UPDATE controls SET pdf_form = ? WHERE id = ?').run(m.pdf_form ? JSON.stringify(m.pdf_form) : null, id);
+    db.prepare('UPDATE controls SET pdf_form = ?, sign_rows = ? WHERE id = ?').run(m.pdf_form ? JSON.stringify(m.pdf_form) : null, m.sign_rows ? 1 : 0, id);
     const file = m.file && zip.file(m.file);
     if (file) {
       const ext = path.extname(m.file).toLowerCase().slice(1);
@@ -405,6 +405,7 @@ app.post('/api/controls/:id/sign', { preHandler: admin }, async (req) => {
   if (!dates.length) fail(400, 'Aucune période choisie');
   const form = formValues(req.body?.values);
   const png2 = req.body?.signature2 ? sigPng(req.body.signature2) : null;
+  if (c.sign_rows) return signRows(c, dates, form, png, req.user);
   const res = [];
   for (const d of dates) {
     const dt = dateParam(d); if (!dt) continue;
@@ -417,6 +418,38 @@ app.post('/api/controls/:id/sign', { preHandler: admin }, async (req) => {
   }
   return { ok: true, res };
 });
+// Feuille signée ligne par ligne (ex. HS15 : un test par semaine sur une feuille trimestrielle) :
+// seules les lignes nouvelles ou modifiées reçoivent la signature du jour, les autres gardent la leur.
+// Une ligne datée dans le futur ne peut pas être signée. Rien n'est envoyé par e-mail (bouton ✉ pour l'envoyer).
+const parseFrDate = (t) => { const m = String(t || '').trim().match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})$/); if (!m) return null; const y = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]); return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`; };
+async function signRows(c, dates, form, png, user) {
+  if (dates.length !== 1) fail(400, 'Une seule période à la fois pour une feuille signée ligne par ligne');
+  const dt = dateParam(dates[0]); if (!dt) fail(400, 'Période invalide');
+  const p = CT.periodOf(c.periodicity, dt), run = CT.runFor(c, p);
+  const fields = await CT.formSpec(c), vals = form || {}, old = run.form_values ? JSON.parse(run.form_values) : {};
+  const rowSigs = run.row_sigs ? JSON.parse(run.row_sigs) : {};
+  const groups = {}; for (const f of fields.filter((x) => x.table)) (groups[f.rk] ||= []).push(f);
+  const today = new Date().toISOString().slice(0, 10), changed = [];
+  const v = (f, src) => String(src[f.i] ?? f.def ?? '').trim();
+  for (const [rk, fs_] of Object.entries(groups)) {
+    const df = fs_.find((f) => /^date\b/i.test(f.label)); if (!df) continue;
+    const d = v(df, vals);
+    if (!d) { delete rowSigs[rk]; continue; }
+    const iso = parseFrDate(d); if (!iso) fail(400, `Date illisible « ${d} » (ligne ${fs_[0].row}) : format jj/mm/aa`);
+    if (iso > today) fail(400, `Ligne ${fs_[0].row} datée du ${d} : une ligne se signe le jour du test, pas à l'avance.`);
+    if (!rowSigs[rk] || fs_.some((f) => v(f, vals) !== v(f, old))) changed.push(rk);
+  }
+  if (!changed.length && Object.keys(rowSigs).length === Object.keys(run.row_sigs ? JSON.parse(run.row_sigs) : {}).length) fail(400, 'Aucune nouvelle ligne à signer : saisis la date du test sur la ligne concernée.');
+  if (changed.length) {
+    const dir = path.join(ARCHIVE_DIR, String(c.id)); fs.mkdirSync(dir, { recursive: true });
+    const sf = path.join(dir, `signature_${p.key}_lignes_${Date.now()}.png`); fs.writeFileSync(sf, png);
+    for (const rk of changed) rowSigs[rk] = { file: path.relative(ARCHIVE_DIR, sf), name: user.name, at: new Date().toISOString() };
+  }
+  db.prepare('UPDATE control_runs SET row_sigs = ? WHERE id = ?').run(JSON.stringify(rowSigs), run.id);
+  await CT.generate(c, p, { mail: false, signer: { id: user.id, name: user.name, png }, form: vals });
+  audit(user.id, 'lignes signées', { control: c.name, period: p.key, rows: changed.length });
+  return { ok: true, res: [{ period: p.key, sent: false, rows: changed.length }] };
+}
 // Champs à remplir {{?…}} : valeurs envoyées par l'app → { index: texte }
 function formValues(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
@@ -427,8 +460,9 @@ function formValues(v) {
 app.get('/api/controls/:id/form', { preHandler: admin }, async (req) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
   const p = dateParam(req.query.date) ? CT.periodOf(c.periodicity, dateParam(req.query.date)) : CT.targetPeriod(c);
-  const run = db.prepare('SELECT form_values, signed_at FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
-  return { period: { key: p.key, label: p.label }, fields: CT.fieldDefaults(await CT.formSpec(c), p), sig2: await CT.hasSig2(c), values: run?.form_values ? JSON.parse(run.form_values) : null, signed_at: run?.signed_at || null };
+  const run = db.prepare('SELECT form_values, signed_at, row_sigs FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
+  return { period: { key: p.key, label: p.label }, fields: CT.fieldDefaults(await CT.formSpec(c), p), sig2: await CT.hasSig2(c), sign_rows: !!c.sign_rows,
+    row_sigs: run?.row_sigs ? Object.fromEntries(Object.entries(JSON.parse(run.row_sigs)).map(([k, x]) => [k, { name: x.name, at: x.at }])) : {}, values: run?.form_values ? JSON.parse(run.form_values) : null, signed_at: run?.signed_at || null };
 });
 // Enregistrement des champs sans signer (brouillon) : le document non signé est régénéré, rien n'est envoyé.
 app.post('/api/controls/:id/draft', { preHandler: admin }, async (req) => {
