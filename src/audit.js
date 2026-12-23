@@ -111,7 +111,7 @@ export function controlState(spec, controls, now = new Date()) {
   const ids = list.map((c) => c.id), ph = ids.map(() => '?').join(',');
   const runs = db.prepare(`SELECT r.*, c.form_fields FROM control_runs r JOIN controls c ON c.id = r.control_id WHERE r.control_id IN (${ph})`).all(...ids);
   const done = (r) => !!(r.completed_at || (r.signed_at && r.form_fields));
-  const doneDay = (r) => (r.completed_at || r.signed_at || '').slice(0, 10);
+  const doneDay = (r) => (r.done_on || r.completed_at || r.signed_at || '').slice(0, 10);
   const today = iso(now), ctl = list.map((c) => ({ id: c.id, name: c.name }));
   if (spec.mode === 'recent') {
     const last = runs.filter(done).map(doneDay).sort().pop();

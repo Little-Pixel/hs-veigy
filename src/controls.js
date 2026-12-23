@@ -13,6 +13,9 @@ const JOURS = ['LUNDI', 'MARDI', 'MERCREDI', 'JEUDI', 'VENDREDI', 'SAMEDI', 'DIM
 const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
 if (!cols('controls').includes('sign_required')) db.exec('ALTER TABLE controls ADD COLUMN sign_required INTEGER NOT NULL DEFAULT 0');
 if (!cols('controls').includes('form_fields')) db.exec('ALTER TABLE controls ADD COLUMN form_fields INTEGER NOT NULL DEFAULT 0');
+if (!cols('controls').includes('pdf_form')) db.exec('ALTER TABLE controls ADD COLUMN pdf_form TEXT');
+if (!cols('control_runs').includes('done_on')) db.exec('ALTER TABLE control_runs ADD COLUMN done_on TEXT');
+if (!cols('control_runs').includes('scan_file')) db.exec('ALTER TABLE control_runs ADD COLUMN scan_file TEXT');
 for (const [c, d] of [['signed_at', 'TEXT'], ['signed_by', 'INTEGER'], ['signature', 'TEXT'], ['visa_at', 'TEXT'], ['visa_by', 'INTEGER'], ['reminded_at', 'TEXT'], ['form_values', 'TEXT']])
   if (!cols('control_runs').includes(c)) db.exec(`ALTER TABLE control_runs ADD COLUMN ${c} ${d}`);
 export const fieldDefaults = (fields, p) => { const v = placeholders(p); return fields.map((f) => ({ ...f, def: resolveDef(f.def, v) })); };
@@ -154,7 +157,10 @@ export async function refreshFormCount(c) {
   db.prepare('UPDATE controls SET form_fields = ? WHERE id = ?').run(n, c.id); return n;
 }
 setTimeout(() => { for (const c of db.prepare('SELECT * FROM controls').all()) refreshFormCount(c); }, 500);
+// Formulaire PDF : champs placés par coordonnées (pdf_form = { fields: [{ label, def, x, y, w, lines, size, replace }], signature: { x, y, w, h } })
+export const pdfForm = (c) => { try { return c.pdf_form ? JSON.parse(c.pdf_form) : null; } catch { return null; } };
 export async function formSpec(c) {
+  if (c.file_type === 'pdf') return (pdfForm(c)?.fields || []).map((f, i) => ({ i, ...parseField(`?${f.label}=${f.def ?? ''}`), row: '', table: false, lines: f.lines || 1 }));
   if (c.file_type !== 'docx' || !fs.existsSync(templatePath(c))) return [];
   const f = templatePath(c), st = fs.statSync(f), k = `${f}:${st.mtimeMs}`;
   if (!specCache.has(k)) {
@@ -286,6 +292,52 @@ export async function fillPdf(buf, vals, stamp, pos = 'haut-droite', sig = null)
   }
   return Buffer.from(await pdf.save());
 }
+// Remplit un formulaire PDF « plat » : texte écrit aux coordonnées (origine en haut à gauche, comme pdftotext),
+// « replace » masque le texte d'origine (ex. « Yes/No ») avant d'écrire la réponse.
+export async function fillPdfForm(buf, spec, vals, form, sig) {
+  const pdf = await PDFDocument.load(buf, { ignoreEncryption: true }), pages = pdf.getPages();
+  const f = await pdf.embedFont(StandardFonts.Helvetica), fb = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const clean = (t) => String(t ?? '').replace(/\u2264/g, '<=').replace(/\u2265/g, '>=').replace(/\u2248/g, '~').replace(/[\u2192\u279c]/g, '->').replace(/\u26a0\ufe0f?/g, '/!\\').replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/[\u2013\u2014]/g, '-').replace(/\u2026/g, '...').replace(/[^\x20-\xFF\n]/g, '');
+  const wrap = (text, font, size, w) => {
+    const out = [];
+    for (const para of clean(text).split('\n')) {
+      let line = '';
+      for (const word of para.split(/\s+/)) { const t = line ? `${line} ${word}` : word; if (font.widthOfTextAtSize(t, size) > w && line) { out.push(line); line = word; } else line = t; }
+      out.push(line);
+    }
+    return out;
+  };
+  spec.fields.forEach((fd, i) => {
+    const page = pages[fd.page || 0], H = page.getHeight(), size = fd.size || 10;
+    const pf = parseField(`?${fd.label}=${fd.def ?? ''}`);
+    const v = form && form[i] !== undefined && form[i] !== null ? String(form[i]) : resolveDef(pf.def, vals);
+    if (fd.replace) page.drawRectangle({ x: fd.replace.x, y: H - fd.replace.y - fd.replace.h, width: fd.replace.w, height: fd.replace.h, color: rgb(1, 1, 1) });
+    if (!v.trim()) return;
+    const font = fd.bold || fd.replace ? fb : f, lines = wrap(v, font, size, fd.w || 200).slice(0, fd.lines || 1);
+    lines.forEach((ln, k) => page.drawText(ln, { x: fd.x, y: H - fd.y - k * size * 1.25, size, font, color: rgb(0.05, 0.15, 0.45) }));
+  });
+  for (const t of spec.texts || []) {
+    const txt = subst(t.text, vals); if (/\{\{/.test(txt) || !txt.trim()) continue;
+    const page = pages[t.page || 0]; page.drawText(clean(txt), { x: t.x, y: page.getHeight() - t.y, size: t.size || 10, font: f, color: rgb(0.05, 0.15, 0.45) });
+  }
+  if (sig && spec.signature) {
+    const s = spec.signature, page = pages[s.page || 0], H = page.getHeight(), img = await pdf.embedPng(sig);
+    let w = s.w, hh = (img.height / img.width) * w; if (hh > s.h) { hh = s.h; w = (img.width / img.height) * hh; }
+    page.drawImage(img, { x: s.x, y: H - s.y - hh, width: w, height: hh });
+  }
+  return Buffer.from(await pdf.save());
+}
+// Fusion : document de l'app (PDF) + scan de la feuille papier au verso (PDF ou photo)
+export async function appendScan(mainBuf, scanBuf, ext) {
+  const pdf = await PDFDocument.load(mainBuf, { ignoreEncryption: true });
+  if (ext === '.pdf') { const src = await PDFDocument.load(scanBuf, { ignoreEncryption: true }); for (const pg of await pdf.copyPages(src, src.getPageIndices())) pdf.addPage(pg); }
+  else {
+    const img = ext === '.png' ? await pdf.embedPng(scanBuf) : await pdf.embedJpg(scanBuf);
+    const land = img.width > img.height, W = land ? 841.89 : 595.28, H = land ? 595.28 : 841.89, page = pdf.addPage([W, H]), k = Math.min((W - 40) / img.width, (H - 40) / img.height);
+    page.drawImage(img, { x: (W - img.width * k) / 2, y: (H - img.height * k) / 2, width: img.width * k, height: img.height * k });
+  }
+  return Buffer.from(await pdf.save());
+}
 // Conversion en PDF si LibreOffice est installé sur le serveur (facultatif).
 function toPdf(file) {
   return new Promise((resolve) => {
@@ -309,6 +361,7 @@ export function runFor(c, p) {
 export async function fillFor(c, p, now = new Date(), signer = null, form = null) {
   const vals = placeholders(p, now), buf = fs.readFileSync(templatePath(c));
   if (signer) { vals.SIGNE_PAR = signer.name; vals.SIGNE_LE = fr(now); }
+  if (c.file_type === 'pdf' && pdfForm(c)) return fillPdf(await fillPdfForm(buf, pdfForm(c), vals, form, signer?.png), vals, c.pdf_stamp, c.pdf_pos, null);
   return c.file_type === 'docx' ? fillDocx(buf, vals, signer?.png, form) : c.file_type === 'xlsx' ? fillXlsx(buf, vals) : fillPdf(buf, vals, c.pdf_stamp, c.pdf_pos, signer?.png);
 }
 // signer = { id, name, png } pour un document signé

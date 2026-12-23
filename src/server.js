@@ -322,13 +322,14 @@ app.post('/api/controls/import-pack', { preHandler: admin }, async (req) => {
   const JSZip = (await import('jszip')).default; let zip;
   try { zip = await JSZip.loadAsync(await f.toBuffer()); } catch { fail(400, 'Archive .zip illisible'); }
   const man = JSON.parse(await zip.file('manifest.json')?.async('string') || 'null');
-  if (!man?.controls?.length) fail(400, 'manifest.json absent ou vide');
+  if (!man?.controls?.length && !man?.records?.length) fail(400, 'manifest.json absent ou vide');
   const out = [];
-  for (const m of man.controls) {
+  for (const m of man.controls || []) {
     const v = controlFields(m); if (!v.name) continue;
     const ex = db.prepare('SELECT * FROM controls WHERE name = ?').get(v.name);
     const id = ex ? ex.id : db.prepare('INSERT INTO controls (name, category, periodicity, offset_days, gen_hour, recipients, instructions, pdf_stamp, pdf_pos, active, sort, sign_required) VALUES (@name,@category,@periodicity,@offset_days,@gen_hour,@recipients,@instructions,@pdf_stamp,@pdf_pos,@active,@sort,@sign_required)').run(v).lastInsertRowid;
-    if (ex) db.prepare('UPDATE controls SET category=@category, periodicity=@periodicity, offset_days=@offset_days, gen_hour=@gen_hour, instructions=@instructions, sign_required=@sign_required, sort=@sort WHERE id=@id').run({ ...v, id });
+    if (ex) db.prepare('UPDATE controls SET category=@category, periodicity=@periodicity, offset_days=@offset_days, gen_hour=@gen_hour, instructions=@instructions, sign_required=@sign_required, sort=@sort, pdf_stamp=@pdf_stamp, pdf_pos=@pdf_pos WHERE id=@id').run({ ...v, id });
+    db.prepare('UPDATE controls SET pdf_form = ? WHERE id = ?').run(m.pdf_form ? JSON.stringify(m.pdf_form) : null, id);
     const file = m.file && zip.file(m.file);
     if (file) {
       const ext = path.extname(m.file).toLowerCase().slice(1);
@@ -341,7 +342,24 @@ app.post('/api/controls/import-pack', { preHandler: admin }, async (req) => {
     }
     out.push({ name: v.name, updated: !!ex });
   }
-  audit(req.user.id, 'pack de contrôles importé', { n: out.length }); return { ok: true, controls: out };
+  // Relevés passés (feuilles papier retranscrites) : valeurs + scan au verso, non signés numériquement
+  const records = [];
+  for (const rec of man.records || []) {
+    const c = db.prepare('SELECT * FROM controls WHERE name = ?').get(String(rec.control || ''));
+    const doneOn = dayOk(rec.done_on);
+    if (!c || !doneOn) { records.push({ control: rec.control, error: !c ? 'contrôle introuvable' : 'date invalide' }); continue; }
+    const p = CT.periodOf(c.periodicity, new Date(`${doneOn}T12:00:00`));
+    const ex = db.prepare('SELECT * FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key);
+    if (ex?.signed_at || ex?.completed_at) { records.push({ control: c.name, period: p.label, skipped: 'déjà renseigné' }); continue; }
+    const values = formValues(rec.values);
+    if (values) await CT.generate(c, p, { mail: false, userId: req.user.id, form: values }); else CT.runFor(c, p);
+    const scan = rec.scan && zip.file(rec.scan);
+    const ext = scan ? path.extname(rec.scan).toLowerCase().replace('.jpeg', '.jpg') : null;
+    const r = runById(db.prepare('SELECT id FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key).id);
+    await completeRun(r, { upload: scan ? { ext, buf: await scan.async('nodebuffer') } : null, visa: null, comment: str(rec.comment, 1000), doneOn, merge: true, user: req.user });
+    records.push({ control: c.name, period: p.label });
+  }
+  audit(req.user.id, 'pack de contrôles importé', { n: out.length, records: records.length }); return { ok: true, controls: out, records };
 });
 app.get('/api/controls/:id/template', { preHandler: viewer }, async (req, reply) => {
   const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id);
@@ -424,33 +442,67 @@ const runById = (id) => db.prepare('SELECT r.*, c.name control_name, c.file_type
 const inArchive = (rel) => { const p = path.resolve(ARCHIVE_DIR, rel || ''); if (!rel || !p.startsWith(ARCHIVE_DIR + path.sep) || !fs.existsSync(p)) fail(404, 'Fichier introuvable'); return p; };
 app.get('/api/runs/:id/file', { preHandler: viewer }, async (req, reply) => { const r = runById(req.params.id); if (!r) fail(404, 'Introuvable'); const p = inArchive(r.file); return sendFile(reply, p, path.basename(p)); });
 app.get('/api/runs/:id/completed', { preHandler: viewer }, async (req, reply) => { const r = runById(req.params.id); if (!r) fail(404, 'Introuvable'); const p = inArchive(r.completed_file); return sendFile(reply, p, r.completed_name || path.basename(p)); });
-app.post('/api/runs/:id/complete', { preHandler: admin }, async (req) => {
-  const r = runById(req.params.id); if (!r) fail(404, 'Introuvable');
-  let rel = r.completed_file, name = r.completed_name, comment = r.comment, visa = null, upload = null;
-  if (req.isMultipart()) {
-    for await (const part of req.parts()) {
-      if (part.type === 'file') {
-        const ext = path.extname(part.filename).toLowerCase();
-        if (!['.pdf', '.jpg', '.jpeg', '.png', '.docx', '.xlsx'].includes(ext)) fail(400, 'Formats acceptés : PDF, JPG, PNG, Word, Excel.');
-        const buf = await part.toBuffer(); if (buf.length) upload = { ext, buf };
-      } else if (part.fieldname === 'comment') comment = str(part.value, 1000);
-      else if (part.fieldname === 'visa' && part.value) visa = sigPng(part.value);
-    }
-  } else comment = str(req.body?.comment ?? comment, 1000);
+// Feuille papier rendue : scan (PDF ou photo), visa éventuel, date de réalisation.
+// merge = 1 : le scan est ajouté au verso du document généré par l'app (si c'est un PDF).
+async function completeRun(r, { upload, visa, comment, doneOn, merge, user }) {
+  let rel = r.completed_file, name = r.completed_name, scanRel = r.scan_file || null;
   const dir = path.join(ARCHIVE_DIR, String(r.control_id)); fs.mkdirSync(dir, { recursive: true });
+  // scan d'origine conservé à part : il est réutilisé si le document de l'app est régénéré (signature ajoutée…)
+  if (upload && ['.pdf', '.jpg', '.png'].includes(upload.ext)) { const sf = path.join(dir, `SCAN_${r.period}_${Date.now()}${upload.ext}`); fs.writeFileSync(sf, upload.buf); scanRel = path.relative(ARCHIVE_DIR, sf); }
+  else if (!upload && merge && scanRel && fs.existsSync(path.join(ARCHIVE_DIR, scanRel))) upload = { ext: path.extname(scanRel).toLowerCase(), buf: fs.readFileSync(path.join(ARCHIVE_DIR, scanRel)) };
+  const genPdf = r.file && /\.pdf$/i.test(r.file) && fs.existsSync(path.join(ARCHIVE_DIR, r.file)) ? path.join(ARCHIVE_DIR, r.file) : null;
   if (upload) {
     let { ext, buf } = upload;
-    if (visa && ['.pdf', '.jpg', '.jpeg', '.png'].includes(ext)) { buf = await CT.stampVisa(buf, ext, visa, `${req.user.name}`); ext = '.pdf'; }
+    if (visa && ['.pdf', '.jpg', '.jpeg', '.png'].includes(ext)) { buf = await CT.stampVisa(buf, ext, visa, `${user.name}`); ext = '.pdf'; }
+    if (merge && genPdf && ['.pdf', '.jpg', '.jpeg', '.png'].includes(ext)) { buf = await CT.appendScan(fs.readFileSync(genPdf), buf, ext); ext = '.pdf'; }
     const f = path.join(dir, `COMPLETE_${r.period}_${Date.now()}${ext}`); fs.writeFileSync(f, buf);
     rel = path.relative(ARCHIVE_DIR, f); name = `${r.control_name}_${r.period}_complete${ext}`;
   } else if (visa && rel && /\.(pdf|jpe?g|png)$/i.test(rel)) {
-    const ext = path.extname(rel).toLowerCase(), buf = await CT.stampVisa(fs.readFileSync(inArchive(rel)), ext, visa, req.user.name);
+    const ext = path.extname(rel).toLowerCase(), buf = await CT.stampVisa(fs.readFileSync(inArchive(rel)), ext, visa, user.name);
     const f = path.join(dir, `COMPLETE_${r.period}_${Date.now()}.pdf`); fs.writeFileSync(f, buf);
     rel = path.relative(ARCHIVE_DIR, f); name = `${r.control_name}_${r.period}_complete.pdf`;
   }
-  db.prepare('UPDATE control_runs SET completed_at = ?, completed_by = ?, completed_file = ?, completed_name = ?, comment = ? WHERE id = ?').run(new Date().toISOString(), req.user.id, rel, name, comment, r.id);
-  if (visa) db.prepare('UPDATE control_runs SET visa_at = ?, visa_by = ? WHERE id = ?').run(new Date().toISOString(), req.user.id, r.id);
+  db.prepare('UPDATE control_runs SET completed_at = ?, completed_by = ?, completed_file = ?, completed_name = ?, comment = ?, done_on = ?, scan_file = ? WHERE id = ?').run(new Date().toISOString(), user.id, rel, name, comment ?? r.comment, doneOn || r.done_on || null, scanRel, r.id);
+  if (visa) db.prepare('UPDATE control_runs SET visa_at = ?, visa_by = ? WHERE id = ?').run(new Date().toISOString(), user.id, r.id);
+}
+async function readCompleteParts(req, extra = {}) {
+  const out = { upload: null, visa: null, fields: {} };
+  for await (const part of req.parts({ limits: { files: 1, fileSize: 25 * 1024 * 1024 } })) {
+    if (part.type === 'file') {
+      const ext = path.extname(part.filename).toLowerCase();
+      if (!['.pdf', '.jpg', '.jpeg', '.png', '.docx', '.xlsx'].includes(ext)) fail(400, 'Formats acceptés : PDF, JPG, PNG, Word, Excel.');
+      const buf = await part.toBuffer(); if (buf.length) out.upload = { ext: ext === '.jpeg' ? '.jpg' : ext, buf };
+    } else if (part.fieldname === 'visa' && part.value) out.visa = sigPng(part.value);
+    else out.fields[part.fieldname] = part.value;
+  }
+  return out;
+}
+const dayOk = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null);
+app.post('/api/runs/:id/complete', { preHandler: admin }, async (req) => {
+  const r = runById(req.params.id); if (!r) fail(404, 'Introuvable');
+  if (!req.isMultipart()) { db.prepare('UPDATE control_runs SET completed_at = ?, completed_by = ?, comment = ? WHERE id = ?').run(new Date().toISOString(), req.user.id, str(req.body?.comment ?? r.comment, 1000), r.id); return { ok: true }; }
+  const { upload, visa, fields } = await readCompleteParts(req);
+  await completeRun(r, { upload, visa, comment: str(fields.comment ?? r.comment, 1000), doneOn: dayOk(fields.done_on), merge: fields.merge === '1', user: req.user });
   audit(req.user.id, 'contrôle complété', { control: r.control_name, period: r.period }); return { ok: true };
+});
+// Relevé passé ou fait sur papier : période choisie par la date de réalisation, retranscription facultative
+// (champs + signature → document de l'app), scan de la feuille papier ajouté au verso.
+app.post('/api/controls/:id/past', { preHandler: admin }, async (req) => {
+  const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(req.params.id); if (!c) fail(404, 'Introuvable');
+  if (!req.isMultipart()) fail(400, 'Envoi invalide');
+  const { upload, fields } = await readCompleteParts(req);
+  const doneOn = dayOk(fields.done_on); if (!doneOn) fail(400, 'Date de réalisation manquante');
+  if (doneOn > new Date().toISOString().slice(0, 10)) fail(400, 'La date de réalisation ne peut pas être dans le futur');
+  let values = null; try { values = fields.values ? formValues(JSON.parse(fields.values)) : null; } catch { fail(400, 'Valeurs illisibles'); }
+  const png = fields.signature ? sigPng(fields.signature) : null;
+  const p = CT.periodOf(c.periodicity, new Date(`${doneOn}T12:00:00`));
+  if (values || png) await CT.generate(c, p, { mail: false, userId: req.user.id, form: values || {}, ...(png ? { signer: { id: req.user.id, name: req.user.name, png } } : {}) });
+  else CT.runFor(c, p);
+  const r = runById(db.prepare('SELECT id FROM control_runs WHERE control_id = ? AND period = ?').get(c.id, p.key).id);
+  if (!upload && !values && !png && !r.scan_file) fail(400, 'Joins le scan de la feuille ou retranscris-la');
+  await completeRun(r, { upload, visa: null, comment: str(fields.comment, 1000), doneOn, merge: true, user: req.user });
+  if (!upload && !r.completed_file && r.file) db.prepare('UPDATE control_runs SET completed_file = file, completed_name = ? WHERE id = ?').run(`${c.name}_${p.key}${path.extname(r.file)}`, r.id);
+  audit(req.user.id, 'relevé passé ajouté', { control: c.name, period: p.key, done_on: doneOn }); return { ok: true, period: p.label };
 });
 app.post('/api/runs/:id/uncomplete', { preHandler: admin }, async (req) => {
   const r = runById(req.params.id); if (!r) fail(404, 'Introuvable');

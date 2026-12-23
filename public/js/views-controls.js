@@ -46,7 +46,8 @@ async function importPack() {
       if (!file.files[0]) { toast('Choisis le fichier', 'bad'); return false; }
       const fd = new FormData(); fd.append('file', file.files[0]);
       const r = await api('/api/controls/import-pack', { method: 'POST', form: fd });
-      toast(`${r.controls.length} contrôle(s) importé(s)`, 'good'); emit('refresh');
+      const rec = r.records || [], bad = rec.filter((x) => x.error || x.skipped);
+      toast([r.controls.length ? `${r.controls.length} contrôle(s) importé(s)` : '', rec.length ? `${rec.length - bad.length} relevé(s) passé(s) ajouté(s)` : '', ...bad.map((x) => `${x.control} ${x.period || ''} : ${x.error || x.skipped}`)].filter(Boolean).join(' · '), bad.length ? 'bad' : 'good'); emit('refresh');
     } }]);
 }
 export async function viewControls() {
@@ -68,29 +69,32 @@ export async function viewControls() {
 
 async function completeRun(r) {
   const file = h('input', { type: 'file', accept: '.pdf,.jpg,.jpeg,.png,.docx,.xlsx' });
+  const today = new Date().toISOString().slice(0, 10), doneOn = h('input', { type: 'date', value: r.done_on || (today < r.end_day ? today : r.end_day), max: today });
+  const canMerge = /\.pdf$/i.test(r.file || ''), merge = h('input', { type: 'checkbox', checked: canMerge });
   const comment = h('textarea', { value: r.comment || '', placeholder: 'Remarque (ex. « déclencheur 4 HS, OT créé »)' });
   const wantVisa = h('input', { type: 'checkbox', checked: true }), pad = sigPad(), padBox = h('div', {}, pad.el);
   wantVisa.addEventListener('change', () => { padBox.style.display = wantVisa.checked ? '' : 'none'; });
-  await modal(`Période ${r.period} — contrôle effectué`, h('div', {}, field('Document complété (scan ou photo)', file, 'Facultatif, mais recommandé pour l\'archive et les audits.'), field('Commentaire', comment),
+  await modal(`Période ${r.period} — contrôle effectué`, h('div', {}, h('div', { class: 'grid g2' }, field('Date de réalisation', doneOn), field('Document complété (scan ou photo)', file, 'Facultatif, mais recommandé pour l\'archive et les audits.')),
+    canMerge ? h('label', { class: 'check' }, merge, h('b', {}, 'Ajouter le scan au verso du document de l\'app'), h('span', { class: 'muted small' }, ' (un seul PDF : version numérique signée + feuille papier)')) : null,
+    field('Commentaire', comment),
     h('label', { class: 'check' }, wantVisa, h('b', {}, 'Apposer mon visa'), h('span', { class: 'muted small' }, ' (signature + « Vérifié par … le … » sur le scan, converti en PDF)')), padBox),
     [{ label: 'Annuler' }, { label: 'Marquer comme fait', class: 'primary', onclick: async () => {
-      const fd = new FormData(); fd.append('comment', comment.value);
+      const fd = new FormData(); fd.append('comment', comment.value); fd.append('done_on', doneOn.value); fd.append('merge', canMerge && merge.checked ? '1' : '0');
       if (wantVisa.checked) { if (pad.isEmpty()) { toast('Signe dans le cadre, ou décoche le visa', 'bad'); return false; } fd.append('visa', pad.toDataURL()); }
       if (file.files[0]) fd.append('file', file.files[0]);
       await api(`/api/runs/${r.id}/complete`, { method: 'POST', form: fd }); toast('Contrôle archivé', 'good'); emit('refresh');
     } }]);
 }
 
-// Remplissage des champs {{?…}} du modèle + signature. sel = [{ key, label, start }]
-async function openFill(c, sel) {
-  const spec = await api(`/api/controls/${c.id}/form?date=${sel[0].start}`);
-  const one = sel.length === 1, fields = spec.fields, inputs = {};
-  const val = (f) => (one && spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : f.def);
+// Formulaire des champs {{?…}} (Word) ou des champs d'un PDF. val(f) = valeur initiale.
+function buildForm(fields, val) {
+  const inputs = {};
   const ctl = (f, v, onchange) => {
     if (f.options.length) {
       const opts = f.options.includes(v) || !v ? f.options : [v, ...f.options];
       return h('select', { onchange }, opts.map((o) => h('option', { value: o, selected: o === v }, o || '—')));
     }
+    if ((f.lines || 1) > 1) return h('textarea', { rows: Math.min(f.lines, 5), oninput: onchange, placeholder: f.def ? '' : 'à saisir' }, v);
     return h('input', { value: v, placeholder: /^date\b/i.test(f.label) ? 'jj/mm/aa' : f.def ? '' : 'à saisir', onchange, oninput: onchange });
   };
   for (const f of fields) inputs[f.i] = ctl(f, val(f));
@@ -107,26 +111,64 @@ async function openFill(c, sel) {
     : h('div', { class: 'table-wrap ftable' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, ''), cols.map((l) => h('th', {}, l))),
       h('tr', { class: 'allrow' }, h('th', {}, 'Toutes les lignes'), cols.map((l) => h('th', {}, allCtl(l))))),
       h('tbody', {}, rows.map((r, k) => h('tr', {}, h('td', {}, h('b', {}, r.row || `Ligne ${k + 1}`)), cols.map((l) => h('td', {}, r.byLabel[l] ? inputs[r.byLabel[l].i] : '')))))));
-  const pad = sigPad(); let warned = false;
   const values = () => Object.fromEntries(fields.map((f) => [f.i, inputs[f.i].value]));
   const empties = () => { let n = 0; for (const r of rows) { const fs = Object.values(r.byLabel); if (fs.some((f) => /^date\b/i.test(f.label) && !inputs[f.i].value.trim())) continue; n += fs.filter((f) => !inputs[f.i].value.trim()).length; } return n + loose.filter((f) => !inputs[f.i].value.trim()).length; };
+  const el = h('div', {},
+    loose.length ? h('div', { class: 'grid g2 floose' }, loose.map((f) => h('div', { class: (f.lines || 1) > 1 ? 'span2' : '' }, field(f.label, inputs[f.i])))) : null,
+    grid, rows.length ? h('p', { class: 'muted small' }, 'Une ligne dont la date est vide reste vierge sur la feuille (pas de signature).') : null);
+  return { el, values, empties };
+}
+// Remplissage des champs du modèle + signature. sel = [{ key, label, start }]
+async function openFill(c, sel) {
+  const spec = await api(`/api/controls/${c.id}/form?date=${sel[0].start}`);
+  const one = sel.length === 1, fields = spec.fields;
+  const form = buildForm(fields, (f) => (one && spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : f.def));
+  const pad = sigPad(); let warned = false;
   const body = h('div', {},
     h('p', { class: 'muted', style: { marginTop: 0 } }, one ? `${spec.period.label}${spec.signed_at ? ' — déjà signé : une nouvelle signature remplace le document.' : ''}` : `${sel.length} périodes (${sel.map((u) => u.key).join(', ')}) : les mêmes valeurs seront utilisées pour chacune.`),
-    loose.length ? h('div', { class: 'grid g2' }, loose.map((f) => field(f.label, inputs[f.i]))) : null,
-    grid,
-    h('p', { class: 'muted small' }, 'Une ligne dont la date est vide reste vierge sur la feuille (pas de signature).'),
+    form.el,
     h('div', { class: 'section' }, 'Signature'), pad.el, h('p', { class: 'muted small' }, `Signataire : ${state.me.name}`));
   const sign = async () => {
     if (pad.isEmpty()) { toast('Signe dans le cadre', 'bad'); return false; }
-    const n = empties(); if (n && !warned) { warned = true; toast(`${n} champ(s) vide(s) — clique encore sur Signer pour signer quand même`, 'bad'); return false; }
-    const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: pad.toDataURL(), values: values() } });
+    const n = form.empties(); if (n && !warned) { warned = true; toast(`${n} champ(s) vide(s) — clique encore sur Signer pour signer quand même`, 'bad'); return false; }
+    const r = await api(`/api/controls/${c.id}/sign`, { method: 'POST', body: { dates: sel.map((u) => u.start), signature: pad.toDataURL(), values: form.values() } });
     const err = r.res.filter((x) => x.error); toast(err.length ? err[0].error : `${r.res.length} document(s) signé(s)${r.res.some((x) => x.sent) ? ', envoi en cours' : ''}`, err.length ? 'bad' : 'good');
     emit('refresh'); return true;
   };
   const actions = [{ label: 'Annuler' }];
-  if (one && !spec.signed_at) actions.push({ label: 'Enregistrer sans signer', onclick: async () => { await api(`/api/controls/${c.id}/draft`, { method: 'POST', body: { date: sel[0].start, values: values() } }); toast('Valeurs enregistrées', 'good'); emit('refresh'); return true; } });
+  if (one && !spec.signed_at) actions.push({ label: 'Enregistrer sans signer', onclick: async () => { await api(`/api/controls/${c.id}/draft`, { method: 'POST', body: { date: sel[0].start, values: form.values() } }); toast('Valeurs enregistrées', 'good'); emit('refresh'); return true; } });
   actions.push({ label: '✍ Signer', class: 'primary', onclick: sign });
   return modal(`${c.name}`, body, actions, { wide: true, focus: false });
+}
+// Relevé passé ou fait sur papier : scan de la feuille + retranscription facultative (champs + signature).
+async function pastRecord(c) {
+  const today = new Date().toISOString().slice(0, 10);
+  const done = h('input', { type: 'date', value: today, max: today });
+  const file = h('input', { type: 'file', accept: '.pdf,image/*' }), comment = h('input', { placeholder: 'Remarque (facultatif)' });
+  const zone = h('div'); let form = null, pad = null;
+  const transcribe = h('input', { type: 'checkbox', checked: !!c.form_fields });
+  const load = async () => {
+    zone.replaceChildren(); form = null; pad = null;
+    if (!transcribe.checked || !c.form_fields) return;
+    const spec = await api(`/api/controls/${c.id}/form?date=${done.value || today}`);
+    form = buildForm(spec.fields, (f) => (spec.values && spec.values[f.i] !== undefined ? spec.values[f.i] : /^date\b/i.test(f.label) && done.value ? done.value.split('-').reverse().join('/') : f.def));
+    pad = sigPad();
+    zone.append(h('p', { class: 'muted small' }, `Période : ${spec.period.label}`), form.el, h('div', { class: 'section' }, 'Signature numérique (facultatif)'), pad.el);
+  };
+  done.addEventListener('change', load); transcribe.addEventListener('change', load);
+  await load();
+  return modal(`${c.name} — relevé passé / papier`, h('div', {},
+    h('p', { class: 'muted', style: { marginTop: 0 } }, 'Pour un contrôle fait sur papier (ou avant l\'app) : la période est déterminée par la date de réalisation. Le scan de la feuille papier est ajouté au verso du document de l\'app.'),
+    h('div', { class: 'grid g2' }, field('Date de réalisation', done), field('Scan ou photo de la feuille papier', file)),
+    c.form_fields ? h('label', { class: 'check' }, transcribe, h('b', {}, 'Retranscrire dans la version numérique'), h('span', { class: 'muted small' }, ' (lisible, signée, avec le scan au verso)')) : null,
+    zone, field('Remarque', comment)), [{ label: 'Annuler' }, { label: 'Enregistrer', class: 'primary', onclick: async () => {
+    if (!file.files[0] && !form) { toast('Joins le scan ou retranscris la feuille', 'bad'); return false; }
+    const fd = new FormData(); fd.append('done_on', done.value); fd.append('comment', comment.value);
+    if (form) fd.append('values', JSON.stringify(form.values()));
+    if (pad && !pad.isEmpty()) fd.append('signature', pad.toDataURL());
+    if (file.files[0]) fd.append('file', file.files[0]);
+    const r = await api(`/api/controls/${c.id}/past`, { method: 'POST', form: fd }); toast(`Relevé enregistré (${r.period})`, 'good'); emit('refresh'); return true;
+  } }], { wide: true, focus: false });
 }
 function upcomingCard(c) {
   const boxes = [];
@@ -171,7 +213,7 @@ export async function viewControl(id) {
       h('td', {}, r.generated_at ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/file`); } }, `⬇ ${fmtDateTime(r.generated_at)}`) : '—'),
       h('td', {}, r.signed_at ? h('span', { class: 'chip green', title: `Signé le ${fmtDateTime(r.signed_at)}` }, `✍ ${r.signed_initials || ''}`) : c.sign_required && r.generated_at ? h('span', { class: 'chip amber' }, 'à signer') : '—'),
       h('td', {}, r.mailed_at ? h('span', { class: 'chip green' }, `envoyé ${fmtDateTime(r.mailed_at)}`) : r.mail_error ? h('span', { class: 'chip red', title: r.mail_error }, 'échec envoi') : h('span', { class: 'chip gray' }, 'non envoyé')),
-      h('td', {}, r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}${r.visa_at ? ' · visa ✍' : ''}`),
+      h('td', {}, r.completed_at ? [h('span', { class: 'chip green' }, `fait ${fmtDate(r.done_on || r.completed_at)}${r.completed_initials ? ` · ${r.completed_initials}` : ''}${r.visa_at ? ' · visa ✍' : ''}`),
         r.completed_file ? h('a', { class: 'lnk', href: '#', title: 'Document complété', onclick: (e) => { e.preventDefault(); download(`/api/runs/${r.id}/completed`); } }, ' 📎') : null]
         : h('span', { class: `chip ${late ? 'red' : 'amber'}` }, late ? 'non complété' : 'à compléter')),
       h('td', { style: { whiteSpace: 'normal', maxWidth: '260px' }, class: 'small' }, r.comment || ''),
@@ -184,6 +226,7 @@ export async function viewControl(id) {
   };
   return h('div', {},
     h('div', { class: 'topline' }, h('a', { class: 'btn ghost', href: '#/controles' }, '←'), h('h1', {}, c.name), h('span', { class: `chip ${st.color}` }, st.text), h('span', { class: 'spacer' }),
+      isAdmin() ? h('button', { class: 'btn', onclick: () => pastRecord(c) }, '＋ Relevé passé / papier') : null,
       isAdmin() ? h('button', { class: 'btn', onclick: () => editControl(c) }, '✎ Modifier') : null),
     h('div', { class: 'grid g2' },
       h('div', { class: 'card' }, h('h3', {}, 'Programmation'),
