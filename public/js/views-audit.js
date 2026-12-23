@@ -121,7 +121,8 @@ export async function viewAudit(tab = 'points') {
     .map(([k, l, href]) => h('a', { class: `tab ${tab === k ? 'on' : ''}`, href }, l)));
   const head = h('div', {},
     h('div', { class: 'topline' }, h('h1', {}, 'Audit H&S'), h('span', { class: 'muted' }, `${st.title} · ${st.version}`), h('span', { class: 'spacer' }),
-      h('button', { class: 'btn', onclick: () => download('/api/audit/export.xlsx') }, '⬇ Dossier Excel'),
+      h('button', { class: 'btn', onclick: () => download('/api/audit/export.xlsx') }, '⬇ Excel'),
+      h('button', { class: 'btn', title: 'Excel + toutes les pièces justificatives + feuilles des registres (12 mois)', onclick: () => { toast('Préparation du dossier…'); download('/api/audit/export.zip'); } }, '⬇ Dossier complet (.zip)'),
       isAdmin() ? h('button', { class: 'btn ghost', onclick: importCatalog }, '⇪ Référentiel') : null),
     h('div', { class: 'kpis' },
       h('div', { class: 'kpi green' }, h('b', {}, `${s.rate} %`), h('span', {}, `points prêts (${s.green}/${s.total})`)),

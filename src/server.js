@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import JSZip from 'jszip';
 import fastifyStatic from '@fastify/static';
 import fastifyCookie from '@fastify/cookie';
 import fastifyMultipart from '@fastify/multipart';
@@ -521,6 +522,42 @@ app.post('/api/audit/attest', { preHandler: admin }, async (req) => {
 app.post('/api/audit/point', { preHandler: admin }, async (req) => {
   const b = req.body || {}, p = AU.catalog()?.points.find((x) => x.id === b.point_id); if (!p) fail(400, 'Point inconnu');
   AU.setPoint(p.id, !!b.na, str(b.note, 1000), req.user.id); return { ok: true };
+});
+// Dossier complet : Excel + tous les justificatifs classés + feuilles des registres de l'app sur 12 mois
+app.get('/api/audit/export.zip', { preHandler: viewer }, async (req, reply) => {
+  const st = AU.state(); if (!st) fail(400, 'Aucun référentiel');
+  const day = new Date().toISOString().slice(0, 10), root = `Dossier_audit_HS_${day}`;
+  const safe = (t, n = 80) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w .()&+-]+/g, '_').replace(/_+/g, '_').slice(0, n).trim();
+  const zip = new JSZip(), base = `${req.protocol}://${req.headers.host}`;
+  zip.file(`${root}/Dossier_audit.xlsx`, Buffer.from(await exportAudit(st, base)));
+  const links = [];
+  Object.entries(st.docs).forEach(([k, d], i) => {
+    const dir = `${root}/Justificatifs/${String(i + 1).padStart(2, '0')} - ${safe(d.label, 70)}`;
+    for (const e of d.list) {
+      if (e.url) links.push(`${d.label}\n  ${e.label || ''} (${e.doc_date}) : ${e.url}\n`);
+      if (!e.file) continue;
+      const f = path.join(AU.PROOF_DIR, path.basename(e.file)); if (!fs.existsSync(f)) continue;
+      const ext = path.extname(e.file_name || e.file) || path.extname(e.file);
+      zip.file(`${dir}/${e.doc_date}_${safe(path.basename(e.file_name || e.file, ext), 60)}_${e.id}${ext}`, fs.readFileSync(f));
+    }
+  });
+  if (links.length) zip.file(`${root}/Justificatifs/Liens SharePoint.txt`, `Justificatifs classés sous forme de lien (non inclus dans le zip)\n\n${links.join('\n')}`);
+  // Registres de l'app liés à l'audit : feuille complétée (scan) sinon document signé, 12 derniers mois
+  const ids = new Set(st.points.flatMap((p) => (p.comp?.controls || []).flatMap((c) => c.controls.map((x) => x.id))));
+  const from = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
+  for (const id of ids) {
+    const c = db.prepare('SELECT * FROM controls WHERE id = ?').get(id); if (!c) continue;
+    const dir = `${root}/Registres/${safe(c.name, 70)}`;
+    for (const r of db.prepare('SELECT * FROM control_runs WHERE control_id = ? AND end_day >= ? ORDER BY start_day').all(id, from)) {
+      const rel = r.completed_file || (r.signed_at ? r.file : null); if (!rel) continue;
+      let f; try { f = inArchive(rel); } catch { continue; }
+      if (!fs.existsSync(f)) continue;
+      zip.file(`${dir}/${r.period}_${r.completed_file ? 'complete' : 'signe'}${path.extname(f)}`, fs.readFileSync(f));
+    }
+  }
+  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+  audit(req.user.id, 'dossier d\'audit téléchargé', { size: buf.length });
+  reply.header('Content-Disposition', `attachment; filename="${root}.zip"`); reply.type('application/zip'); return buf;
 });
 app.get('/api/audit/export.xlsx', { preHandler: viewer }, async (req, reply) => {
   const st = AU.state(); if (!st) fail(400, 'Aucun référentiel');
