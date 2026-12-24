@@ -46,8 +46,18 @@ export function evalCell(type, value, now = new Date()) {
     // absence (arrêt, congé long…) : formation du trimestre impossible, le statut reste valide — à former au retour
     if (/^(absent|absence|arr[eê]t)/i.test(q)) return { color: 'green', text: 'Absent — formation au retour' };
     if (q.toUpperCase() === 'N/A') return { color: 'gray', text: 'N/A' };
-    if (q === cq) return lastMonthOfQuarter(now) ? { color: 'amber', text: `${q} (dernier mois)` } : { color: 'green', text: q };
     if (q === '') return { color: 'red', text: 'Non renseigné', missing: true };
+    // Formation du trimestre N valable jusqu'au dernier jour du trimestre N+1 ;
+    // « à surveiller » le dernier mois de validité (1 mois avant le 1er jour du trimestre où elle expire).
+    const n = Math.ceil((now.getMonth() + 1) / 3), m = q.match(/^Quarter ([1-4])$/);
+    if (m) {
+      const k = Number(m[1]), prev = n === 1 ? 4 : n - 1;
+      const endOf = (qq) => { const y = now.getFullYear() + (qq < n ? 1 : 0); return new Date(y, qq * 3, 0); };
+      if (k === n) return { color: 'green', text: `${q} — valable jusqu'au ${fmtFR(endOf(n === 4 ? 1 : n + 1))}` };
+      if (k === prev) return lastMonthOfQuarter(now)
+        ? { color: 'amber', text: `${q} — expire le ${fmtFR(endOf(n))}, formation ${cq} à faire` }
+        : { color: 'green', text: `${q} — valable jusqu'au ${fmtFR(endOf(n))}` };
+    }
     return { color: 'red', text: `${q} (attendu : ${cq})` };
   }
   if (type === 'date') {
