@@ -1,6 +1,6 @@
 // Évaluation des cellules du suivi staff — partagé entre le navigateur et le serveur.
 export const STATUS_OPTIONS = ['✅', '❎', '⚠', 'N/A'];
-export const QUARTER_OPTIONS = ['Quarter 1', 'Quarter 2', 'Quarter 3', 'Quarter 4', 'HS03'];
+export const QUARTER_OPTIONS = ['Quarter 1', 'Quarter 2', 'Quarter 3', 'Quarter 4', 'HS03', 'Absent (arrêt)'];
 export const DATE_OVERRIDES = ['STAGIAIRE', 'APPRENTI', 'N/A', '?', '❎', '⚠'];
 export const FIELD_TYPES = { status: 'Statut (✅ ❎ ⚠ N/A)', date: "Date d'expiration", quarter: 'Trimestre (HS02)', text: 'Texte libre' };
 export const SOON_DAYS = 90; // orange en dessous
@@ -43,6 +43,8 @@ export function evalCell(type, value, now = new Date()) {
   if (type === 'quarter') {
     const cq = currentQuarter(now), q = normQuarter(v);
     if (q === 'HS03') return { color: 'green', text: 'HS03 (permanent)' };
+    // absence (arrêt, congé long…) : formation du trimestre impossible, le statut reste valide — à former au retour
+    if (/^(absent|absence|arr[eê]t)/i.test(q)) return { color: 'green', text: 'Absent — formation au retour' };
     if (q.toUpperCase() === 'N/A') return { color: 'gray', text: 'N/A' };
     if (q === cq) return lastMonthOfQuarter(now) ? { color: 'amber', text: `${q} (dernier mois)` } : { color: 'green', text: q };
     if (q === '') return { color: 'red', text: 'Non renseigné', missing: true };
