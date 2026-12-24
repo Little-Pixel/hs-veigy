@@ -23,7 +23,7 @@ export const splitEmails = (s) => String(s || '').split(/[,;\s]+/).map((x) => x.
 export const adminRecipients = () => splitEmails(meta('mail_to'));
 export const mailReady = () => !!meta('smtp_host') || !!process.env.SMTP_DEBUG_DIR;
 
-export async function sendMail({ subject, html, attachments = [], kind = 'manuel', ref = '', to, cc = [] }) {
+export async function sendMail({ subject, html, attachments = [], kind = 'manuel', ref = '', to, cc = [], replyTo }) {
   const s = mailSettings({ withSecret: true });
   const dest = (to && to.length ? to : adminRecipients());
   const ccs = cc.filter((x) => !dest.includes(x));
@@ -33,7 +33,7 @@ export async function sendMail({ subject, html, attachments = [], kind = 'manuel
   // Mode test : les e-mails sont écrits dans un dossier au lieu d'être envoyés.
   if (process.env.SMTP_DEBUG_DIR) {
     const tr = nodemailer.createTransport({ streamTransport: true, buffer: true });
-    const info = await tr.sendMail({ from: s.mail_from || 'test@local', to: dest.join(', '), cc: ccs.join(', ') || undefined, subject, html, attachments });
+    const info = await tr.sendMail({ from: s.mail_from || 'test@local', to: dest.join(', '), cc: ccs.join(', ') || undefined, replyTo, subject, html, attachments });
     fs.mkdirSync(process.env.SMTP_DEBUG_DIR, { recursive: true });
     fs.writeFileSync(path.join(process.env.SMTP_DEBUG_DIR, `${Date.now()}-${kind}.eml`), info.message);
     log(true, subject); return;
@@ -42,7 +42,7 @@ export async function sendMail({ subject, html, attachments = [], kind = 'manuel
   const port = Number(s.smtp_port || 587);
   const tr = nodemailer.createTransport({ host: s.smtp_host, port, secure: port === 465, auth: s.smtp_user ? { user: s.smtp_user, pass: s.smtp_pass } : undefined, connectionTimeout: 20000 });
   try {
-    await tr.sendMail({ from: s.mail_from || s.smtp_user, to: dest.join(', '), cc: ccs.join(', ') || undefined, subject, html, attachments });
+    await tr.sendMail({ from: s.mail_from || s.smtp_user, to: dest.join(', '), cc: ccs.join(', ') || undefined, replyTo, subject, html, attachments });
     log(true, subject);
   } catch (e) {
     log(false, e.message);

@@ -42,10 +42,24 @@ export async function viewStaff() {
     h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'dot green' }), 'conforme'), h('span', {}, h('i', { class: 'dot amber' }), 'à surveiller : échéance < 90 j ou à renseigner'), h('span', {}, h('i', { class: 'dot red' }), 'expiré ou non conforme'), h('span', {}, h('i', { class: 'dot gray' }), 'N/A ou cas particulier')));
 }
 
-function outlook(to, emp, label, when, team) {
-  const subject = `Relance document H&S — ${emp} (${team})`;
-  const body = `Bonjour,\n\nMerci de bien vouloir mettre à jour le document suivant pour ${emp} :\n${label}${when ? ` — ${when}` : ''}\n\nLe document est à déposer sur le SharePoint.\n\nMerci,\nAlexis Muffat`;
-  return `https://outlook.office.com/mail/deeplink/compose?to=${encodeURIComponent(to || '')}&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+// Relance d'un chef d'équipe : aperçu modifiable, envoi par l'app (réponses vers toi) ou ouverture dans ta messagerie.
+// (L'ancien lien Outlook Web renvoyait vers la page de connexion et perdait le message.)
+function remind(t, e, label, when) {
+  const to = h('input', { type: 'email', value: t.lead_email || '', placeholder: 'adresse du chef d\'équipe' });
+  const cc = h('input', { value: state.remindCc || '', placeholder: 'facultatif' });
+  const subject = h('input', { value: `Relance document H&S — ${e.name} (${t.label})` });
+  const body = h('textarea', { rows: 9 }, `Bonjour${t.lead_name ? ` ${t.lead_name}` : ''},\n\nMerci de bien vouloir mettre à jour le document suivant pour ${e.name} :\n${label}${when ? ` — ${when}` : ''}\n\nLe document est à déposer sur le SharePoint.\n\nMerci,\n${state.me.name}`);
+  const mailto = () => `mailto:${encodeURIComponent(to.value.trim())}?${[cc.value.trim() ? `cc=${encodeURIComponent(cc.value.trim())}` : '', `subject=${encodeURIComponent(subject.value)}`, `body=${encodeURIComponent(body.value)}`].filter(Boolean).join('&')}`;
+  return modal(`Relancer ${t.lead_name || 'le chef d\'équipe'}`, h('div', {},
+    !t.lead_email ? h('p', { class: 'note' }, 'Pas d\'adresse pour ce chef d\'équipe : renseigne-la ici, ou durablement dans Réglages › Équipes & colonnes.') : null,
+    h('div', { class: 'grid g2' }, field('À', to), field('Cc', cc)), field('Objet', subject), field('Message', body),
+    h('p', { class: 'muted small' }, '« Envoyer » part depuis l\'app (adresse d\'envoi du registre) ; les réponses arrivent sur ton adresse. « Ma messagerie » ouvre un nouveau mail prêt dans Outlook (ordinateur ou téléphone).')),
+  [{ label: 'Annuler' }, { label: 'Ma messagerie', onclick: () => { if (!to.value.trim()) { toast('Indique le destinataire', 'bad'); return false; } location.href = mailto(); return true; } },
+    { label: '✉ Envoyer', class: 'primary', onclick: async () => {
+      if (!to.value.trim()) { toast('Indique le destinataire', 'bad'); return false; }
+      await api('/api/staff/remind', { method: 'POST', body: { to: to.value, cc: cc.value, subject: subject.value, body: body.value, employee_id: e.id } });
+      state.remindCc = cc.value; toast(`Relance envoyée à ${to.value.trim()}`, 'good'); return true;
+    } }], { wide: true, focus: false });
 }
 
 async function editCell(t, e, f) {
@@ -160,8 +174,8 @@ export async function viewTeam(id, params) {
       }),
       h('td', {}, nd ? [h('span', { class: `chip ${nd.color}` }, fmtDate(isoDay(nd.date))), h('span', { class: 'muted small' }, ` ${nd.label}`)] : h('span', { class: 'chip gray' }, '—')),
       h('td', {}, h('span', { class: `pill ${g}` }, GL[g])),
-      h('td', {}, nd || g !== 'green' ? h('a', { class: 'btn small', target: '_blank', rel: 'noopener', title: "Préparer un e-mail Outlook au chef d'équipe",
-        href: outlook(t.lead_email, e.name, nd ? nd.label : 'documents H&S', nd ? `échéance ${fmtDate(isoDay(nd.date))}` : '', t.label) }, '✉ Relancer') : null));
+      h('td', {}, nd || g !== 'green' ? h('button', { class: 'btn small', title: "Relancer le chef d'équipe par e-mail",
+        onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); remind(t, e, nd ? nd.label : 'documents H&S', nd ? `échéance ${fmtDate(isoDay(nd.date))}` : ''); } }, '✉ Relancer') : null));
     return tr;
   });
   tbody.append(...rows);
@@ -182,7 +196,7 @@ export async function viewTeam(id, params) {
       }),
       h('div', { class: 'row', style: { marginTop: '8px' } },
         isAdmin() ? h('button', { class: 'btn small', onclick: () => editEmployee(teams, t, e) }, '✎ Modifier') : null,
-        nd || g !== 'green' ? h('a', { class: 'btn small', target: '_blank', rel: 'noopener', href: outlook(t.lead_email, e.name, nd ? nd.label : 'documents H&S', nd ? `échéance ${fmtDate(isoDay(nd.date))}` : '', t.label) }, '✉ Relancer') : null)));
+        nd || g !== 'green' ? h('button', { class: 'btn small', onclick: (ev) => { ev.stopPropagation(); remind(t, e, nd ? nd.label : 'documents H&S', nd ? `échéance ${fmtDate(isoDay(nd.date))}` : ''); } }, '✉ Relancer') : null)));
     return card;
   });
   let filt = 'all';

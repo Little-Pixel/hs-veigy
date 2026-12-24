@@ -13,7 +13,7 @@ import { FIELD_TYPES } from '../public/js/eval.js';
 import * as ST from './staff.js';
 import * as CT from './controls.js';
 import { exportStaff } from './export.js';
-import { mailSettings, saveMailSettings, sendMail, wrapHtml, adminRecipients } from './mail.js';
+import { mailSettings, saveMailSettings, sendMail, wrapHtml, adminRecipients, esc, splitEmails } from './mail.js';
 import { startJobs } from './jobs.js';
 import * as VF from './verify.js';
 import * as AU from './audit.js';
@@ -199,6 +199,17 @@ app.delete('/api/staff/employees/:id', { preHandler: admin }, async (req) => {
   const e = db.prepare('SELECT * FROM employees WHERE id = ?').get(req.params.id); if (!e) fail(404, 'Introuvable');
   db.prepare("UPDATE employees SET active = 0, left_at = datetime('now') WHERE id = ?").run(e.id);
   audit(req.user.id, 'salarié retiré du suivi', { name: e.name });
+  return { ok: true };
+});
+// Relance manuelle d'un chef d'équipe pour un salarié : envoyée par l'app (réponses vers l'admin)
+app.post('/api/staff/remind', { preHandler: admin }, async (req) => {
+  const b = req.body || {}, to = splitEmails(str(b.to, 500)), cc = splitEmails(str(b.cc, 500));
+  if (!to.length) fail(400, 'Indique l\'adresse du destinataire');
+  if ([...to, ...cc].some((x) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))) fail(400, 'Adresse e-mail invalide');
+  const subject = str(b.subject, 200) || 'Relance document H&S', body = str(b.body, 5000);
+  const html = wrapHtml(subject, body.split(/\n{2,}/).map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join(''));
+  await sendMail({ to, cc, subject, html, kind: 'relance manuelle', ref: String(int(b.employee_id, 0) || ''), replyTo: adminRecipients()[0] });
+  audit(req.user.id, 'relance envoyée', { to: to.join(', '), employee: int(b.employee_id, 0) });
   return { ok: true };
 });
 app.get('/api/staff/recap/:teamId', { preHandler: admin }, async (req) => {
