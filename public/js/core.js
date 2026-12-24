@@ -51,7 +51,8 @@ export async function api(path, { method = 'GET', body, form } = {}) {
   let res;
   try {
     res = await fetch(path, { method, credentials: 'same-origin',
-      headers: form ? { 'x-requested-with': 'hs' } : body !== undefined ? { 'content-type': 'application/json' } : {},
+      // en-tête toujours présent : la protection CSRF du serveur refusait les DELETE/POST sans corps (« Requête refusée »)
+      headers: { 'x-requested-with': 'hs', ...(!form && body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: form || (body !== undefined ? JSON.stringify(body) : undefined) });
   } catch { throw new ApiError(0, 'Pas de connexion au serveur.'); }
   if (res.status === 401 && path !== '/api/login') { state.me = null; emit('auth'); }
