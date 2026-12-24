@@ -49,7 +49,7 @@ async function remind(t, e, label, when) {
   const reply = (m.reply_to || m.mail_to || '').split(/[,;\s]+/).filter((x) => x.includes('@'))[0] || '';
   const to = h('input', { type: 'email', value: t.lead_email || '', placeholder: 'adresse du chef d\'équipe' });
   const cc = h('input', { value: state.remindCc || '', placeholder: 'facultatif' });
-  const subject = h('input', { value: `No Reply - Relance document H&S — ${e.name} (${t.label})` });
+  const subject = h('input', { value: `Relance document H&S — ${e.name} (${t.label})` });
   const body = h('textarea', { rows: 10 }, `Bonjour${t.lead_name ? ` ${t.lead_name}` : ''},\n\nMerci de bien vouloir mettre à jour le document suivant pour ${e.name} :\n${label}${when ? ` — ${when}` : ''}\n\n${reply ? `Le document est à transmettre à mon adresse ${reply}` : 'Le document est à me transmettre par e-mail.'}\n\nMerci,\n${state.me.name}`);
   const mailto = () => `mailto:${encodeURIComponent(to.value.trim())}?${[cc.value.trim() ? `cc=${encodeURIComponent(cc.value.trim())}` : '', `subject=${encodeURIComponent(subject.value)}`, `body=${encodeURIComponent(body.value)}`].filter(Boolean).join('&')}`;
   return modal(`Relancer ${t.lead_name || 'le chef d\'équipe'}`, h('div', {},

@@ -76,7 +76,7 @@ export function recapEmail(t, now = new Date()) {
     ? `<p>Bonjour${t.lead_name ? ` ${esc(t.lead_name)}` : ''},</p><p>Voici le point hebdomadaire des documents H&amp;S de l'équipe <b>${esc(t.label)}</b> : ${list.length} point(s) à régulariser${exp ? `, dont <b style="color:#9c2b22">${exp} expiré(s) ou non conforme(s)</b>` : ''}.</p>
 ${rowsHtml(list)}<p>Merci de récupérer les documents à jour et de les transmettre${replyAddress() ? ` à mon adresse <b>${esc(replyAddress())}</b>` : ''}, pour que je mette le suivi à jour.</p><p>Merci,<br>${esc(s.mail_signature)}</p>`
     : `<p>Bonjour${t.lead_name ? ` ${esc(t.lead_name)}` : ''},</p><p>Tous les documents H&amp;S de l'équipe <b>${esc(t.label)}</b> sont à jour cette semaine. Merci !</p><p>${esc(s.mail_signature)}</p>`;
-  return { subject: `No Reply - Suivi documents H&S — ${t.label} — ${list.length ? `${list.length} point(s) à régulariser` : 'tout est à jour'}`, html: wrapHtml(`Point hebdo — ${t.label}`, body), count: list.length };
+  return { subject: `Suivi documents H&S — ${t.label} — ${list.length ? `${list.length} point(s) à régulariser` : 'tout est à jour'}`, html: wrapHtml(`Point hebdo — ${t.label}`, body), count: list.length };
 }
 export function adminRecapEmail(teams, now = new Date()) {
   const all = []; for (const t of teams) for (const x of teamIssues(t, now)) all.push({ ...x, team: t.label });
@@ -136,7 +136,7 @@ export async function sendAlerts({ now = new Date() } = {}) {
     const body = `<p>Bonjour${t.lead_name && to.length ? ` ${esc(t.lead_name)}` : ''},</p><p>Les documents suivants de l'équipe <b>${esc(t.label)}</b> arrivent à échéance ou sont expirés :</p>${rowsHtml(rows)}
 <p>Merci d'anticiper le renouvellement et de transmettre la nouvelle version${replyAddress() ? ` à mon adresse <b>${esc(replyAddress())}</b>` : ''}.</p><p>Merci,<br>${esc(s.mail_signature)}</p>${to.length ? '' : '<p style="color:#8a5a06">(Pas d\'adresse de chef d\'équipe renseignée : alerte envoyée à l\'administrateur.)</p>'}`;
     try {
-      await sendMail({ subject: `No Reply - Échéance documents H&S — ${t.label} — ${items.length} document(s)`, html: wrapHtml(`Échéances — ${t.label}`, body), to: dest, cc: to.length ? cc : [], kind: 'alerte-echeance', ref: t.code });
+      await sendMail({ subject: `Échéance documents H&S — ${t.label} — ${items.length} document(s)`, html: wrapHtml(`Échéances — ${t.label}`, body), to: dest, cc: to.length ? cc : [], kind: 'alerte-echeance', ref: t.code });
       const at = new Date().toISOString();
       db.transaction(() => items.forEach((a) => mark.run(a.employee.id, a.field.id, a.due, a.th, at)))();
       res.push({ team: t.label, sent: items.length });
