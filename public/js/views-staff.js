@@ -44,16 +44,18 @@ export async function viewStaff() {
 
 // Relance d'un chef d'équipe : aperçu modifiable, envoi par l'app (réponses vers toi) ou ouverture dans ta messagerie.
 // (L'ancien lien Outlook Web renvoyait vers la page de connexion et perdait le message.)
-function remind(t, e, label, when) {
+async function remind(t, e, label, when) {
+  const m = (await api('/api/admin/settings')).mail || {};
+  const reply = (m.reply_to || m.mail_to || '').split(/[,;\s]+/).filter((x) => x.includes('@'))[0] || '';
   const to = h('input', { type: 'email', value: t.lead_email || '', placeholder: 'adresse du chef d\'équipe' });
   const cc = h('input', { value: state.remindCc || '', placeholder: 'facultatif' });
-  const subject = h('input', { value: `Relance document H&S — ${e.name} (${t.label})` });
-  const body = h('textarea', { rows: 9 }, `Bonjour${t.lead_name ? ` ${t.lead_name}` : ''},\n\nMerci de bien vouloir mettre à jour le document suivant pour ${e.name} :\n${label}${when ? ` — ${when}` : ''}\n\nLe document est à déposer sur le SharePoint.\n\nMerci,\n${state.me.name}`);
+  const subject = h('input', { value: `No Reply - Relance document H&S — ${e.name} (${t.label})` });
+  const body = h('textarea', { rows: 10 }, `Bonjour${t.lead_name ? ` ${t.lead_name}` : ''},\n\nMerci de bien vouloir mettre à jour le document suivant pour ${e.name} :\n${label}${when ? ` — ${when}` : ''}\n\n${reply ? `Le document est à transmettre à mon adresse ${reply}` : 'Le document est à me transmettre par e-mail.'}\n\nMerci,\n${state.me.name}`);
   const mailto = () => `mailto:${encodeURIComponent(to.value.trim())}?${[cc.value.trim() ? `cc=${encodeURIComponent(cc.value.trim())}` : '', `subject=${encodeURIComponent(subject.value)}`, `body=${encodeURIComponent(body.value)}`].filter(Boolean).join('&')}`;
   return modal(`Relancer ${t.lead_name || 'le chef d\'équipe'}`, h('div', {},
     !t.lead_email ? h('p', { class: 'note' }, 'Pas d\'adresse pour ce chef d\'équipe : renseigne-la ici, ou durablement dans Réglages › Équipes & colonnes.') : null,
     h('div', { class: 'grid g2' }, field('À', to), field('Cc', cc)), field('Objet', subject), field('Message', body),
-    h('p', { class: 'muted small' }, '« Envoyer » part depuis l\'app (adresse d\'envoi du registre) ; les réponses arrivent sur ton adresse. « Ma messagerie » ouvre un nouveau mail prêt dans Outlook (ordinateur ou téléphone).')),
+    h('p', { class: 'muted small' }, `« Envoyer » part depuis l'app (adresse d'envoi du registre)${reply ? ` ; si le collègue répond quand même, la réponse arrive sur ${reply}` : ''}. « Ma messagerie » ouvre un nouveau mail prêt dans Outlook (ordinateur ou téléphone), envoyé depuis ta propre adresse.`)),
   [{ label: 'Annuler' }, { label: 'Ma messagerie', onclick: () => { if (!to.value.trim()) { toast('Indique le destinataire', 'bad'); return false; } location.href = mailto(); return true; } },
     { label: '✉ Envoyer', class: 'primary', onclick: async () => {
       if (!to.value.trim()) { toast('Indique le destinataire', 'bad'); return false; }

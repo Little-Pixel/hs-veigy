@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { db, meta, setMeta } from './db.js';
 
-export const MAIL_KEYS = ['smtp_host', 'smtp_port', 'smtp_user', 'smtp_pass', 'mail_from', 'mail_to', 'club_name'];
+export const MAIL_KEYS = ['smtp_host', 'smtp_port', 'smtp_user', 'smtp_pass', 'mail_from', 'mail_to', 'club_name', 'reply_to'];
 export function mailSettings({ withSecret = false } = {}) {
   const s = Object.fromEntries(MAIL_KEYS.map((k) => [k, meta(k)]));
   s.club_name ||= 'David Lloyd Veigy';
@@ -21,10 +21,13 @@ export function saveMailSettings(b) {
 export const emailOk = (x) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x);
 export const splitEmails = (s) => String(s || '').split(/[,;\s]+/).map((x) => x.trim()).filter(emailOk);
 export const adminRecipients = () => splitEmails(meta('mail_to'));
+// Adresse où arrivent les réponses (l'expéditeur Brevo ne reçoit rien) : réglage dédié, sinon 1re adresse admin
+export const replyAddress = () => splitEmails(meta('reply_to'))[0] || adminRecipients()[0] || '';
 export const mailReady = () => !!meta('smtp_host') || !!process.env.SMTP_DEBUG_DIR;
 
 export async function sendMail({ subject, html, attachments = [], kind = 'manuel', ref = '', to, cc = [], replyTo }) {
   const s = mailSettings({ withSecret: true });
+  replyTo = replyTo || replyAddress() || undefined;
   const dest = (to && to.length ? to : adminRecipients());
   const ccs = cc.filter((x) => !dest.includes(x));
   if (!dest.length) throw new Error('Aucun destinataire (Réglages › E-mail).');

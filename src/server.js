@@ -208,7 +208,7 @@ app.post('/api/staff/remind', { preHandler: admin }, async (req) => {
   if ([...to, ...cc].some((x) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x))) fail(400, 'Adresse e-mail invalide');
   const subject = str(b.subject, 200) || 'Relance document H&S', body = str(b.body, 5000);
   const html = wrapHtml(subject, body.split(/\n{2,}/).map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join(''));
-  await sendMail({ to, cc, subject, html, kind: 'relance manuelle', ref: String(int(b.employee_id, 0) || ''), replyTo: adminRecipients()[0] });
+  await sendMail({ to, cc, subject, html, kind: 'relance manuelle', ref: String(int(b.employee_id, 0) || '') });
   audit(req.user.id, 'relance envoyée', { to: to.join(', '), employee: int(b.employee_id, 0) });
   return { ok: true };
 });

@@ -90,14 +90,15 @@ async function tabMail() {
   const { mail: m } = await api('/api/admin/settings');
   const i = (k, ph, type = 'text') => h('input', { type, value: m[k] || '', placeholder: ph, autocomplete: 'off' });
   const host = i('smtp_host', 'smtp-relay.brevo.com'), port = i('smtp_port', '587'), user = i('smtp_user', 'identifiant SMTP'), pass = h('input', { type: 'password', placeholder: m.has_pass ? '•••••• (inchangé)' : 'clé SMTP', autocomplete: 'new-password' });
-  const from = i('mail_from', 'Registre H&S <adresse@expéditeur>'), to = i('mail_to', 'ton adresse (copies, récap global, documents)'), club = i('club_name', 'David Lloyd Veigy');
+  const from = i('mail_from', 'Registre H&S <adresse@expéditeur>'), to = i('mail_to', 'ton adresse (copies, récap global, documents)'), club = i('club_name', 'David Lloyd Veigy'), reply = i('reply_to', 'ex. hsmanager.veigy@davidlloyd.fr');
   return h('div', { class: 'card', style: { maxWidth: '620px' } }, h('h3', {}, 'Envoi des e-mails (SMTP)'),
     h('p', { class: 'muted small' }, 'Tu peux réutiliser le même compte Brevo que l\'appli maintenance.'),
     field('Serveur', host), field('Port', port), field('Identifiant', user), field('Mot de passe / clé SMTP', pass, 'Tape-le toi-même ; laissé vide, il reste inchangé.'),
-    field('Expéditeur', from), field('Mes adresses (administrateur)', to, 'Reçoivent le récap global, les copies et les documents des contrôles sans destinataire.'), field('Nom du club', club),
+    field('Expéditeur', from), field('Mes adresses (administrateur)', to, 'Reçoivent le récap global, les copies et les documents des contrôles sans destinataire.'),
+    field('Adresse de réponse', reply, 'Là où arrivent les réponses des collègues (l\'expéditeur Brevo ne reçoit rien). Indiquée aussi dans les relances. Vide : ta 1re adresse administrateur.'), field('Nom du club', club),
     h('div', { class: 'row' },
       h('button', { class: 'btn primary', onclick: async () => {
-        await api('/api/admin/settings', { method: 'PUT', body: { mail: { smtp_host: host.value, smtp_port: port.value, smtp_user: user.value, smtp_pass: pass.value, mail_from: from.value, mail_to: to.value, club_name: club.value } } });
+        await api('/api/admin/settings', { method: 'PUT', body: { mail: { smtp_host: host.value, smtp_port: port.value, smtp_user: user.value, smtp_pass: pass.value, mail_from: from.value, mail_to: to.value, club_name: club.value, reply_to: reply.value } } });
         pass.value = ''; toast('Enregistré', 'good');
       } }, 'Enregistrer'),
       h('button', { class: 'btn', onclick: async () => { try { const r = await api('/api/admin/mail/test', { method: 'POST', body: {} }); toast(`E-mail de test envoyé à ${r.to.join(', ')}`, 'good'); } catch (e) { toast(e.message, 'bad'); } } }, 'Envoyer un test')));
