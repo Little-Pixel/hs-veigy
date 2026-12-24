@@ -1,6 +1,6 @@
 // Suivi documentaire du staff : lecture des données, synthèses, relances automatiques.
 import { db, meta, setMeta, audit } from './db.js';
-import { evalCell, globalStatus, nextDeadline, issues, fmtFR, isoDay, currentQuarter } from '../public/js/eval.js';
+import { evalCell, globalStatus, nextDeadline, issues, fmtFR, isoDay, currentQuarter, isCompliant } from '../public/js/eval.js';
 import { sendMail, wrapHtml, esc, splitEmails, adminRecipients, mailReady, replyAddress } from './mail.js';
 
 export const REMINDER_KEYS = ['staff_reminders_on', 'staff_weekly_day', 'staff_weekly_hour', 'staff_alert_hour', 'staff_thresholds', 'staff_soon_days', 'staff_cc_admin', 'mail_signature'];
@@ -29,13 +29,14 @@ export function teamsFull({ all = false } = {}) {
 
 export function overview(now = new Date()) {
   const teams = teamsFull();
-  let total = 0, green = 0, amber = 0, red = 0;
+  let total = 0, green = 0, amber = 0, red = 0, ok = 0;
   const deadlines = [], perTeam = [];
   for (const t of teams) {
-    const s = { id: t.id, label: t.label, total: t.employees.length, green: 0, amber: 0, red: 0, lead: !!t.lead_email };
+    const s = { id: t.id, label: t.label, total: t.employees.length, green: 0, amber: 0, red: 0, ok: 0, lead: !!t.lead_email };
     for (const e of t.employees) {
       const g = globalStatus(t.fields, e.cells, now); total++;
       if (g === 'red') { red++; s.red++; } else if (g === 'amber') { amber++; s.amber++; } else { green++; s.green++; }
+      if (isCompliant(t.fields, e.cells, now)) { ok++; s.ok++; }
       for (const f of t.fields) {
         if (f.type !== 'date') continue;
         const r = evalCell('date', e.cells[f.id]?.value, now);
@@ -45,7 +46,7 @@ export function overview(now = new Date()) {
     perTeam.push(s);
   }
   deadlines.sort((a, b) => a.days - b.days);
-  return { total, green, amber, red, rate: total ? Math.round((green / total) * 100) : 0, teams: perTeam, deadlines, quarter: currentQuarter(now) };
+  return { total, green, amber, red, ok, rate: total ? Math.round((ok / total) * 100) : 0, teams: perTeam, deadlines, quarter: currentQuarter(now) };
 }
 
 // ------------------------------------------------------------------ e-mails
@@ -81,7 +82,7 @@ ${rowsHtml(list)}<p>Merci de récupérer les documents à jour et de les transme
 export function adminRecapEmail(teams, now = new Date()) {
   const all = []; for (const t of teams) for (const x of teamIssues(t, now)) all.push({ ...x, team: t.label });
   const o = overview(now);
-  const body = `<p>Conformité globale : <b>${o.rate} %</b> (${o.green} conformes, ${o.amber} à surveiller, ${o.red} à corriger sur ${o.total} suivis).</p>
+  const body = `<p>Conformité globale : <b>${o.rate} %</b> (${o.ok} conformes sur ${o.total}, dont ${o.ok - o.green} à surveiller ; ${o.total - o.ok} à corriger ou à renseigner).</p>
 ${teams.filter((t) => !t.lead_email).length ? `<p style="color:#8a5a06">Équipes sans adresse de chef d'équipe (aucune relance envoyée) : ${teams.filter((t) => !t.lead_email).map((t) => esc(t.label)).join(', ')}.</p>` : ''}
 ${all.length ? rowsHtml(all) : '<p>Aucun point à régulariser.</p>'}`;
   return { subject: `Récap H&S staff — ${o.rate} % conformes — ${all.length} point(s)`, html: wrapHtml('Récap hebdomadaire — tout le club', body) };

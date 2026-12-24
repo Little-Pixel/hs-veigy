@@ -82,6 +82,15 @@ export function globalStatus(fields, cells, now) {
   }
   return worst;
 }
+// Conforme = rien d'expiré ni de non conforme, et rien « à renseigner » (« à surveiller » reste conforme : encore valide)
+export function isCompliant(fields, cells, now) {
+  for (const f of fields) {
+    if (f.type === 'text') continue;
+    const r = evalCell(f.type, cells[f.id]?.value, now);
+    if (r.color === 'red' || r.missing) return false;
+  }
+  return true;
+}
 export function nextDeadline(fields, cells, now) {
   let best = null;
   for (const f of fields) {

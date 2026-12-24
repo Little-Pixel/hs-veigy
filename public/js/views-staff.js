@@ -31,7 +31,7 @@ export async function viewStaff() {
     teamTabs(teams, null),
     h('div', { class: 'kpis' },
       h('div', { class: 'kpi' }, h('b', {}, o.total), h('span', {}, 'salariés suivis')),
-      h('div', { class: 'kpi green' }, h('b', {}, `${o.rate} %`), h('span', {}, 'conformes')),
+      h('div', { class: 'kpi green' }, h('b', {}, `${o.rate} %`), h('span', {}, `conformes (${o.ok}/${o.total}, à surveiller compris)`)),
       h('div', { class: 'kpi amber' }, h('b', {}, o.amber), h('span', {}, 'à surveiller')),
       h('div', { class: 'kpi red' }, h('b', {}, o.red), h('span', {}, 'à corriger'))),
     q, results,

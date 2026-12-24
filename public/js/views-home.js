@@ -27,7 +27,7 @@ export async function viewHome() {
     h('div', { class: 'topline' }, h('h1', {}, `Bonjour ${state.me.name.split(' ')[0]}`), h('span', { class: 'spacer' }), h('span', { class: 'muted' }, new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))),
     alerts.length ? h('div', { class: 'list', style: { marginBottom: '16px' } }, alerts) : null,
     h('div', { class: 'kpis' },
-      h('a', { class: 'kpi green', href: '#/staff' }, h('b', {}, `${s.rate} %`), h('span', {}, `staff conforme (${s.green}/${s.total})`)),
+      h('a', { class: 'kpi green', href: '#/staff' }, h('b', {}, `${s.rate} %`), h('span', {}, `staff conforme (${s.ok ?? s.green}/${s.total})`)),
       d.audit ? h('a', { class: `kpi ${d.audit.red ? 'red' : d.audit.amber ? 'amber' : 'green'}`, href: '#/audit' }, h('b', {}, `${d.audit.rate} %`), h('span', {}, `audit prêt (${d.audit.green}/${d.audit.total})${d.audit.red ? ` · ${d.audit.red} non conforme(s)` : ''}`)) : null,
       h('a', { class: 'kpi amber', href: '#/staff' }, h('b', {}, s.amber), h('span', {}, 'à surveiller')),
       h('a', { class: 'kpi red', href: '#/staff' }, h('b', {}, s.red), h('span', {}, 'à corriger')),
